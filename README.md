@@ -82,3 +82,7 @@ What has been checked so far:
 - **No ported crate has been built with Rattle yet.** Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of memory, and that has not been done for this project. Until it has, "ready" means only that no known rule fired.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the stages to come.
+
+## License
+
+[MIT](LICENSE)

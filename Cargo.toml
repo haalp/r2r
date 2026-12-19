@@ -3,6 +3,7 @@ name = "rust2rattle"
 version = "0.1.0"
 edition = "2021"
 description = "Rattle everything which is written with Rust"
+license = "MIT"
 repository = "https://github.com/haalp/rust2rattle"
 rust-version = "1.82"
 
