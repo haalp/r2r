@@ -1,0 +1,32 @@
+[package]
+name = "rust2rattle"
+version = "0.1.0"
+edition = "2021"
+description = "Rattle everything which is written with Rust"
+repository = "https://github.com/haalp/rust2rattle"
+rust-version = "1.82"
+
+[[bin]]
+name = "rust2rattle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit"] }
+toml = "0.8"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

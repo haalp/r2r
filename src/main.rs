@@ -1,0 +1,142 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use rust2rattle::manifest::Manifest;
+use rust2rattle::port::{self, Options, Root};
+use rust2rattle::{report, scan};
+
+#[derive(Parser)]
+#[command(
+    name = "rust2rattle",
+    version,
+    about = "Rattle everything which is written with Rust"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Report what stands between a Cargo crate and a Rattle build.
+    Scan {
+        /// The crate's folder, which holds Cargo.toml.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lay a Cargo crate out as a Rattle crate with its Bazel files.
+    Port {
+        /// The crate's folder, which holds Cargo.toml.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Where to write the Rattle crate.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Path to the rattle/ folder of your checkout of anthropics/rattle.
+        #[arg(long, default_value = "../rattle/rattle")]
+        rattle: String,
+        /// Which root to port, when the crate has both.
+        #[arg(long, value_enum)]
+        root: Option<RootArg>,
+        /// The edition, when Cargo.toml inherits it from a workspace.
+        #[arg(long)]
+        edition: Option<String>,
+        /// Features to turn on, besides the defaults.
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        /// Leave the default features off.
+        #[arg(long)]
+        no_default_features: bool,
+        /// Port despite blockers, and write into a folder that is not empty.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RootArg {
+    Lib,
+    Bin,
+}
+
+/// 0: done, and the crate is ready. 2: scanned, but blocked. 1: an error.
+fn run() -> Result<ExitCode> {
+    match Cli::parse().command {
+        Command::Scan { path, json } => {
+            let manifest = Manifest::load(&path)?;
+            let scan = scan::scan_crate(&manifest)?;
+            if json {
+                println!("{}", report::json(&scan));
+            } else {
+                print!("{}", report::human(&scan));
+            }
+            Ok(if scan.ready {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+        Command::Port {
+            path,
+            out,
+            rattle,
+            root,
+            edition,
+            features,
+            no_default_features,
+            force,
+        } => {
+            let manifest = Manifest::load(&path)?;
+            let scan = scan::scan_crate(&manifest)?;
+            let options = Options {
+                out,
+                rattle,
+                root: root.map(|root| match root {
+                    RootArg::Lib => Root::Lib,
+                    RootArg::Bin => Root::Bin,
+                }),
+                edition,
+                features,
+                default_features: !no_default_features,
+                force,
+            };
+            let ported = port::port(&manifest, &scan, &options)?;
+            println!(
+                "wrote {} source file(s) and a {} named `{}` to {}",
+                ported.files,
+                ported.rule,
+                ported.name,
+                ported.out.display()
+            );
+            if scan.reviews > 0 {
+                println!(
+                    "{} finding(s) to review are in {}/rust2rattle.json",
+                    scan.reviews,
+                    ported.out.display()
+                );
+            }
+            println!(
+                "next, on x86-64 Linux with Rattle built:\n  cd {} && bazel build //:{}",
+                ported.out.display(),
+                ported.name
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

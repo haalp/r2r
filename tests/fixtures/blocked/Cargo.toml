@@ -1,0 +1,11 @@
+[package]
+name = "blocked"
+version = "0.1.0"
+edition = "2018"
+build = "build.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1"

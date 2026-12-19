@@ -1,0 +1,10 @@
+[package]
+name = "word-frequency"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["loud"]
+loud = ["extra"]
+extra = []
+quiet = []
