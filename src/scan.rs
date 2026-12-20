@@ -21,7 +21,7 @@ pub struct Scan {
     pub blockers: usize,
     pub reviews: usize,
     pub stats: Stats,
-    /// A `thread_local!` needs `const_eval = True` in the crate's rule.
+    /// A constant that calls a function needs `const_eval = True` in the crate's rule.
     pub needs_const_eval: bool,
     pub findings: Vec<Finding>,
 }
@@ -52,32 +52,61 @@ pub fn scan_crate(manifest: &Manifest) -> Result<Scan> {
 
     // Each file is read, parsed and walked on its own thread. A syntax tree
     // can't cross threads, so only the plain results come back.
-    let scans: Vec<FileScan> = files
+    let scans: Vec<(String, FileScan)> = files
         .par_iter()
         .map(|path| {
             let source = fs::read_to_string(path)
                 .with_context(|| format!("can't read {}", path.display()))?;
-            Ok(scan_file(&relative(dir, path), &source))
+            let name = relative(dir, path);
+            let scan = scan_file(&name, &source);
+            Ok((name, scan))
         })
         .collect::<Result<_>>()?;
 
+    // A file declared as `#[cfg(..)] mod name;` is under that `cfg`, and so is
+    // every file below it. The declaration is in another file, so this is
+    // worked out once all files are read.
+    let mut conditional: Vec<String> = Vec::new();
+    for (name, scan) in &scans {
+        let folder = module_folder(name);
+        for module in &scan.cfg_modules {
+            conditional.push(format!("{folder}{module}.rs"));
+            conditional.push(format!("{folder}{module}/"));
+        }
+    }
+    let is_conditional = |file: &str| {
+        conditional.iter().any(|prefix| {
+            file == prefix || (prefix.ends_with('/') && file.starts_with(prefix.as_str()))
+        })
+    };
+
     let declared: BTreeSet<&str> = scans
         .iter()
-        .flat_map(|scan| scan.declared_macros.iter().map(String::as_str))
+        .flat_map(|(_, scan)| scan.declared_macros.iter().map(String::as_str))
         .collect();
 
     let mut findings = manifest.findings.clone();
     let mut stats = Stats::default();
     let mut needs_const_eval = false;
-    for scan in &scans {
+    for (name, scan) in &scans {
         stats.add(&scan.stats);
         needs_const_eval |= scan.needs_const_eval;
         findings.extend(scan.findings.iter().cloned());
+        let in_cfg_module = is_conditional(name);
         findings.extend(
             scan.pending
                 .iter()
                 .filter(|(name, _)| !declared.contains(name.as_str()))
-                .map(|(_, finding)| finding.clone()),
+                .map(|(_, finding)| {
+                    let mut finding = finding.clone();
+                    if in_cfg_module && finding.severity == Severity::Blocker {
+                        finding.severity = Severity::Review;
+                        finding
+                            .message
+                            .push_str(" This file's module is under a `cfg`, so this matters only when that holds.");
+                    }
+                    finding
+                }),
         );
     }
     findings.sort_by(|a, b| {
@@ -97,6 +126,17 @@ pub fn scan_crate(manifest: &Manifest) -> Result<Scan> {
         needs_const_eval,
         findings,
     })
+}
+
+/// The folder that holds the files of a file's child modules, with a trailing slash.
+fn module_folder(file: &str) -> String {
+    let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+    let stem = name.strip_suffix(".rs").unwrap_or(name);
+    if matches!(stem, "mod" | "lib" | "main") {
+        format!("{folder}/")
+    } else {
+        format!("{folder}/{stem}/")
+    }
 }
 
 fn count(findings: &[Finding], severity: Severity) -> usize {

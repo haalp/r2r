@@ -112,7 +112,7 @@ pub fn build_file(
         ));
     }
     if scan.needs_const_eval {
-        out.push_str("    const_eval = True,  # a thread_local! runs the library's const fns\n");
+        out.push_str("    const_eval = True,  # a constant here calls a function\n");
     }
     out.push_str("    deps = [\"@rattle//library/std\"],\n)\n");
     out

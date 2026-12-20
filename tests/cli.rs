@@ -219,6 +219,197 @@ fn what_is_inside_a_cfg_module_is_conditional_too() {
     assert_eq!(found, [(Severity::Review, 3), (Severity::Blocker, 6)]);
 }
 
+fn blockers(source: &str) -> Vec<(&'static str, usize)> {
+    scan_file("src/lib.rs", source)
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Blocker)
+        .map(|f| (f.rule, f.line))
+        .collect()
+}
+
+// Each case below was built with Rattle 3237c14, which refused or accepted it as stated.
+#[test]
+fn a_raw_pointer_to_an_unsized_type_is_a_blocker() {
+    assert_eq!(
+        blockers("pub fn f(p: *const [u8]) -> *const [u8] { p }"),
+        [("S015", 1), ("S015", 1)]
+    );
+    assert_eq!(blockers("pub fn f(p: *mut [u8]) {}"), [("S015", 1)]);
+    assert_eq!(blockers("pub fn f(p: *const str) {}"), [("S015", 1)]);
+    assert_eq!(
+        blockers("pub fn f(p: *const dyn std::fmt::Debug) {}"),
+        [("S015", 1)]
+    );
+    assert_eq!(
+        blockers("pub fn f(p: std::ptr::NonNull<[u8]>) {}"),
+        [("S015", 1)]
+    );
+    assert_eq!(
+        blockers("fn f(w: &[u8]) -> &[u8] {\n unsafe { &*(w as *const [u8]) }\n}"),
+        [("S015", 2)]
+    );
+    // Accepted: a thin raw pointer, and an unsized type behind a reference, a Box or an Rc.
+    assert_eq!(
+        blockers("pub fn f(p: *const u8) -> *const i8 { p as *const i8 }"),
+        []
+    );
+    assert_eq!(
+        blockers("pub fn f(a: Box<[u8]>, b: std::rc::Rc<str>, c: &std::path::Path) {}"),
+        []
+    );
+}
+
+#[test]
+fn a_trait_impl_for_an_unsized_library_type_is_a_blocker() {
+    assert_eq!(
+        blockers("trait T {}\nimpl T for std::ffi::OsStr {}"),
+        [("S016", 2)]
+    );
+    assert_eq!(
+        blockers("trait T {}\nimpl T for std::path::Path {}"),
+        [("S016", 2)]
+    );
+    assert_eq!(blockers("trait T {}\nimpl T for CStr {}"), [("S016", 2)]);
+    assert_eq!(
+        blockers("trait T {}\nimpl T for dyn std::fmt::Debug {}"),
+        [("S016", 2)]
+    );
+    // Accepted: `str` and slices.
+    assert_eq!(
+        blockers("trait T {}\nimpl T for str {}\nimpl T for [u8] {}"),
+        []
+    );
+}
+
+#[test]
+fn a_constant_that_calls_a_function_asks_for_const_eval() {
+    let needs = |source: &str| scan_file("src/lib.rs", source).needs_const_eval;
+    assert!(needs("pub const N: u32 = 1000u32.ilog10();"));
+    assert!(needs("pub const N: usize = std::mem::size_of::<u64>();"));
+    assert!(needs("static S: Vec<u8> = Vec::new();"));
+    assert!(needs("struct A; impl A { const N: u32 = f(); }"));
+    assert!(needs("fn f() -> u32 { const { 1 + 1 } }"));
+    assert!(needs(
+        "macro_rules! m { ($t:ty) => { const _: () = { assert!(true); }; }; }"
+    ));
+    assert!(needs(
+        "macro_rules! m { ($n:ident) => { const $n: u32 = g(); }; }"
+    ));
+    assert!(!needs("pub const M: u32 = u32::MAX / 2 + 1;"));
+    assert!(!needs(
+        "macro_rules! m { ($t:ty) => { fn f(p: *const $t) {} }; }"
+    ));
+    assert!(!needs("pub fn f() -> u32 { g() }"));
+}
+
+#[test]
+fn unsafe_blocks_are_one_review_for_each_file() {
+    let scan = scan_file(
+        "src/lib.rs",
+        "fn f(v: &[u8]) -> u8 {\n unsafe { *v.as_ptr() }\n}\nfn g() { unsafe {} }",
+    );
+    let found: Vec<_> = scan
+        .findings
+        .iter()
+        .map(|f| (f.rule, f.severity, f.line))
+        .collect();
+    assert_eq!(found, [("S034", Severity::Review, 2)]);
+}
+
+#[test]
+fn a_file_of_a_cfg_module_is_conditional() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src/engine/tests")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"c\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("src/lib.rs"), "mod engine;\n").unwrap();
+    fs::write(
+        dir.path().join("src/engine.rs"),
+        "#[cfg(test)]\nmod tests;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/engine/tests.rs"),
+        "mod deep;\n#[rstest]\nfn a() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/engine/tests/deep.rs"),
+        "#[rstest]\nfn b() {}\n",
+    )
+    .unwrap();
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let scan = scan_crate(&manifest).unwrap();
+    assert!(scan.ready, "{:#?}", scan.findings);
+    assert_eq!(scan.reviews, 2);
+
+    fs::write(dir.path().join("src/engine.rs"), "mod tests;\n").unwrap();
+    assert_eq!(scan_crate(&manifest).unwrap().blockers, 2);
+}
+
+#[test]
+fn a_root_outside_src_is_a_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"r\"\n[lib]\npath = \"lib.rs\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("lib.rs"), "").unwrap();
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let scan = scan_crate(&manifest).unwrap();
+    assert_eq!(rules(&scan, Severity::Blocker), ["M010"]);
+}
+
+#[test]
+fn a_written_final_method_is_a_blocker() {
+    assert_eq!(blockers("impl PartialEq for A {\n fn eq(&self, o: &A) -> bool { true }\n fn ne(&self, o: &A) -> bool { false }\n}"), [("S014", 3)]);
+    assert_eq!(blockers("impl PartialOrd for A {\n fn partial_cmp(&self, o: &A) -> Option<Ordering> { None }\n fn lt(&self, o: &A) -> bool { false }\n}"), [("S014", 3)]);
+    assert_eq!(blockers("impl Ord for A {\n fn cmp(&self, o: &A) -> Ordering { todo!() }\n fn max(self, o: A) -> A { o }\n}"), [("S014", 3)]);
+    // Accepted: an Iterator may write size_hint and nth.
+    assert_eq!(blockers("impl Iterator for I { type Item = u8; fn next(&mut self) -> Option<u8> { None } fn size_hint(&self) -> (usize, Option<usize>) { (0, None) } }"), []);
+}
+
+#[test]
+fn an_associated_type_can_be_str_but_not_path() {
+    assert_eq!(blockers("impl Deref for S {\n type Target = std::path::Path;\n fn deref(&self) -> &Path { &self.0 }\n}"), [("S016", 2)]);
+    assert_eq!(
+        blockers("impl Deref for S { type Target = str; fn deref(&self) -> &str { &self.0 } }"),
+        []
+    );
+    assert_eq!(
+        blockers("impl Deref for S { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }"),
+        []
+    );
+}
+
+#[test]
+fn a_thread_local_beside_a_local_use_is_a_blocker() {
+    assert_eq!(
+        blockers("fn f() -> u64 {\n use std::cell::Cell;\n thread_local! { static X: Cell<u64> = const { Cell::new(0) }; }\n X.with(|c| c.get())\n}"),
+        [("S017", 3)]
+    );
+    assert_eq!(
+        blockers("use std::cell::Cell;\nfn f() -> u64 {\n thread_local! { static X: Cell<u64> = const { Cell::new(0) }; }\n X.with(|c| c.get())\n}"),
+        []
+    );
+}
+
+#[test]
+fn random_state_is_a_review() {
+    let scan = scan_file("src/lib.rs", "use std::collections::hash_map::RandomState;\nfn f() -> HashMap<u8, u8, RandomState> { HashMap::new() }");
+    let found: Vec<_> = scan
+        .findings
+        .iter()
+        .map(|f| (f.rule, f.severity, f.line))
+        .collect();
+    assert_eq!(found, [("S035", Severity::Review, 1)]);
+}
+
 #[test]
 fn rule_names_are_identifiers() {
     assert_eq!(port::rule_name("word-frequency"), "word_frequency");
@@ -250,7 +441,7 @@ rattle_binary(
     name = "word_frequency",
     crate_edition = "2021",
     crate_features = ["extra", "loud"],
-    const_eval = True,  # a thread_local! runs the library's const fns
+    const_eval = True,  # a constant here calls a function
     deps = ["@rattle//library/std"],
 )
 "#

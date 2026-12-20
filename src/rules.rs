@@ -100,6 +100,22 @@ const HAZARD_GLOBS: &[&str] = &[
     "std::os::linux",
 ];
 
+/// Library types with no size, which Rattle accepts only behind `&`, `Box` and the like.
+const UNSIZED_NAMES: &[&str] = &["str", "OsStr", "Path", "CStr"];
+
+/// Provided methods that Rattle marks `final`, by trait. An impl that writes
+/// one is refused. Each was confirmed with a build of Rattle 3237c14.
+const FINAL_METHODS: &[(&str, &[&str])] = &[
+    ("Clone", &["clone_from"]),
+    ("PartialEq", &["ne"]),
+    ("PartialOrd", &["lt", "le", "gt", "ge"]),
+    ("Ord", &["max", "min", "clamp"]),
+];
+
+/// Library types that have no size and, unlike `str` and slices, can't even
+/// be named as an associated type.
+const OPAQUE_UNSIZED: &[&str] = &["OsStr", "Path", "CStr"];
+
 /// Counts that the report prints beside the findings.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Stats {
@@ -128,6 +144,8 @@ pub struct FileScan {
     pub findings: Vec<Finding>,
     pub pending: Vec<(String, Finding)>,
     pub declared_macros: Vec<String>,
+    /// Modules declared as `#[cfg(..)] mod name;`, whose files are conditional.
+    pub cfg_modules: Vec<String>,
     pub needs_const_eval: bool,
     pub stats: Stats,
 }
@@ -156,9 +174,104 @@ pub fn scan_file(relative: &str, source: &str) -> FileScan {
         scan,
         seen_words: BTreeSet::new(),
         cfg_depth: 0,
+        first_unsafe: 0,
+        local_use_depth: 0,
+        seen_random_state: false,
     };
     visitor.visit_file(&file);
-    visitor.scan
+    let mut scan = visitor.scan;
+    if scan.stats.unsafe_blocks > 0 {
+        scan.findings.push(Finding::new(
+            "S034",
+            Severity::Review,
+            relative,
+            visitor.first_unsafe,
+            format!(
+                "{} unsafe block(s) in this file. Rattle verifies unsafe code too, and what it can't prove by itself, such as following a raw pointer, needs a handwritten proof in `proofs/`.",
+                scan.stats.unsafe_blocks
+            ),
+        ));
+    }
+    scan
+}
+
+/// Whether a type has no size of its own: a slice, a `dyn`, or `str` and its kin.
+fn is_unsized(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Slice(_) | syn::Type::TraitObject(_) => true,
+        syn::Type::Paren(inner) => is_unsized(&inner.elem),
+        syn::Type::Group(inner) => is_unsized(&inner.elem),
+        syn::Type::Path(path) => {
+            path.qself.is_none()
+                && path.path.segments.last().is_some_and(|s| {
+                    s.arguments.is_empty() && UNSIZED_NAMES.contains(&s.ident.to_string().as_str())
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Finds a call anywhere in an expression: a function, a method or a macro.
+#[derive(Default)]
+struct CallFinder {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for CallFinder {
+    fn visit_expr_call(&mut self, _: &'ast syn::ExprCall) {
+        self.found = true;
+    }
+    fn visit_expr_method_call(&mut self, _: &'ast syn::ExprMethodCall) {
+        self.found = true;
+    }
+    fn visit_macro(&mut self, _: &'ast syn::Macro) {
+        self.found = true;
+    }
+}
+
+fn has_call(expression: &syn::Expr) -> bool {
+    let mut finder = CallFinder::default();
+    finder.visit_expr(expression);
+    finder.found
+}
+
+/// Whether a macro's tokens declare a constant or a static, or hold a `const`
+/// block. The tokens are not parsed, so this errs toward yes: `const NAME:`
+/// and `const $name:` count, and `*const T` does not.
+fn tokens_declare_constant(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => {
+                if tokens_declare_constant(group.stream()) {
+                    return true;
+                }
+            }
+            TokenTree::Ident(word) if word == "const" || word == "static" => {
+                let mut next = index + 1;
+                if let Some(TokenTree::Group(group)) = trees.get(next) {
+                    if word == "const" && group.delimiter() == Delimiter::Brace {
+                        return true;
+                    }
+                }
+                if matches!(trees.get(next), Some(TokenTree::Ident(w)) if w == "mut") {
+                    next += 1;
+                }
+                if matches!(trees.get(next), Some(TokenTree::Punct(p)) if p.as_char() == '$') {
+                    next += 1;
+                }
+                let named = matches!(trees.get(next), Some(TokenTree::Ident(_)));
+                let colon =
+                    matches!(trees.get(next + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+                if named && colon {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 struct Visitor<'a> {
@@ -167,6 +280,11 @@ struct Visitor<'a> {
     seen_words: BTreeSet<&'static str>,
     /// How many enclosing items carry a `cfg`.
     cfg_depth: usize,
+    /// The line of the file's first unsafe block.
+    first_unsafe: usize,
+    /// How many enclosing blocks hold a `use` of their own.
+    local_use_depth: usize,
+    seen_random_state: bool,
 }
 
 impl Visitor<'_> {
@@ -573,6 +691,11 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         self.check_attributes(attributes, on_enum);
         // What is inside an item under a `cfg` is under it too.
         let conditional = has_cfg(attributes);
+        if let syn::Item::Mod(module) = item {
+            if conditional && module.content.is_none() {
+                self.scan.cfg_modules.push(module.ident.to_string());
+            }
+        }
         self.cfg_depth += usize::from(conditional);
         visit::visit_item(self, item);
         self.cfg_depth -= usize::from(conditional);
@@ -616,7 +739,56 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         visit::visit_item_fn(self, function);
     }
 
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        self.scan.needs_const_eval |= has_call(&item.expr);
+        visit::visit_item_const(self, item);
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        self.scan.needs_const_eval |= has_call(&item.expr);
+        visit::visit_impl_item_const(self, item);
+    }
+
+    fn visit_expr_const(&mut self, block: &'ast syn::ExprConst) {
+        self.scan.needs_const_eval = true;
+        visit::visit_expr_const(self, block);
+    }
+
+    fn visit_type_ptr(&mut self, pointer: &'ast syn::TypePtr) {
+        if is_unsized(&pointer.elem) {
+            self.push(
+                "S015",
+                Severity::Blocker,
+                pointer.span(),
+                "a raw pointer to a type with no size (a slice, `str` or `dyn`) is refused. Keep a thin pointer and a length, or use a reference.",
+            );
+        }
+        visit::visit_type_ptr(self, pointer);
+    }
+
+    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+        if let Some(last) = ty.path.segments.last() {
+            if last.ident == "NonNull" {
+                if let syn::PathArguments::AngleBracketed(arguments) = &last.arguments {
+                    let unsized_argument = arguments.args.iter().any(
+                        |argument| matches!(argument, syn::GenericArgument::Type(inner) if is_unsized(inner)),
+                    );
+                    if unsized_argument {
+                        self.push(
+                            "S015",
+                            Severity::Blocker,
+                            ty.span(),
+                            "a `NonNull` to a type with no size (a slice, `str` or `dyn`) is refused. Keep a thin pointer and a length, or use a reference.",
+                        );
+                    }
+                }
+            }
+        }
+        visit::visit_type_path(self, ty);
+    }
+
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+        self.scan.needs_const_eval |= has_call(&item.expr);
         if matches!(item.mutability, syn::StaticMutability::Mut(_)) {
             self.push(
                 "S001",
@@ -678,19 +850,64 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         if let Some((_, path, _)) = &block.trait_ {
-            let name = path.segments.last().map(|s| s.ident.to_string());
-            if name.as_deref() == Some("Clone") {
-                for item in &block.items {
-                    if let syn::ImplItem::Fn(function) = item {
-                        if function.sig.ident == "clone_from" {
+            match &*block.self_ty {
+                syn::Type::TraitObject(_) => self.push(
+                    "S016",
+                    Severity::Blocker,
+                    block.self_ty.span(),
+                    "an impl of a trait for a `dyn` is not supported yet. Write it for a pointer, such as `&dyn A` or `Box<dyn A>`.",
+                ),
+                syn::Type::Path(target) => {
+                    let name = target.path.segments.last().map(|s| s.ident.to_string());
+                    if let Some(name) = name.filter(|n| OPAQUE_UNSIZED.contains(&n.as_str())) {
+                        self.push(
+                            "S016",
+                            Severity::Blocker,
+                            block.self_ty.span(),
+                            format!("an impl of a trait for `{name}` is refused, since `{name}` has no size. Write it for `&{name}`."),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            let name = path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default();
+            let finals = FINAL_METHODS
+                .iter()
+                .find(|(trait_name, _)| *trait_name == name)
+                .map_or(&[][..], |(_, methods)| *methods);
+            for item in &block.items {
+                match item {
+                    syn::ImplItem::Fn(function) => {
+                        let method = function.sig.ident.to_string();
+                        if finals.contains(&method.as_str()) {
                             self.push(
                                 "S014",
                                 Severity::Blocker,
                                 function.sig.span(),
-                                "a written `clone_from` is refused, since it overrides a `final` method. Move its body into a function of its own.",
+                                format!("a written `{name}::{method}` is refused, since Rattle makes that provided method `final`. Delete it, or move its body into a function of its own."),
                             );
                         }
                     }
+                    syn::ImplItem::Type(alias) => {
+                        if let syn::Type::Path(target) = &alias.ty {
+                            let target = target.path.segments.last().map(|s| s.ident.to_string());
+                            if let Some(target) =
+                                target.filter(|n| OPAQUE_UNSIZED.contains(&n.as_str()))
+                            {
+                                self.push(
+                                    "S016",
+                                    Severity::Blocker,
+                                    alias.span(),
+                                    format!("`type {} = {target}` is refused, since `{target}` has no size. `str` and slices are accepted here, and `{target}` is not.", alias.ident),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -721,8 +938,21 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         visit::visit_expr_method_call(self, call);
     }
 
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let has_use = block
+            .stmts
+            .iter()
+            .any(|statement| matches!(statement, syn::Stmt::Item(syn::Item::Use(_))));
+        self.local_use_depth += usize::from(has_use);
+        visit::visit_block(self, block);
+        self.local_use_depth -= usize::from(has_use);
+    }
+
     fn visit_expr_unsafe(&mut self, block: &'ast syn::ExprUnsafe) {
         self.scan.stats.unsafe_blocks += 1;
+        if self.first_unsafe == 0 {
+            self.first_unsafe = block.span().start().line;
+        }
         visit::visit_expr_unsafe(self, block);
     }
 
@@ -755,8 +985,21 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 invocation.span(),
                 "`include_bytes!` is not supported. Check the bytes in as a constant array.",
             ),
-            "thread_local" => self.scan.needs_const_eval = true,
+            "thread_local" => {
+                self.scan.needs_const_eval = true;
+                if self.local_use_depth > 0 {
+                    self.push(
+                        "S017",
+                        Severity::Blocker,
+                        invocation.span(),
+                        "this `thread_local!` is in a block with a `use` of its own, and Rattle's expansion can't see names that such a `use` brings in. Move the `use` to the module, or write full paths.",
+                    );
+                }
+            }
             _ => {}
+        }
+        if tokens_declare_constant(invocation.tokens.clone()) {
+            self.scan.needs_const_eval = true;
         }
         visit::visit_macro(self, invocation);
     }
@@ -764,6 +1007,15 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
         let text = ident.to_string();
         let text = text.strip_prefix("r#").unwrap_or(&text);
+        if text == "RandomState" && !self.seen_random_state {
+            self.seen_random_state = true;
+            self.push(
+                "S035",
+                Severity::Review,
+                ident.span(),
+                "Rattle's `HashMap` and `HashSet` hash with `FoldState` unless told otherwise, so `HashMap::new()` is not a `HashMap<K, V, RandomState>`. Leave the hasher out of the type, or build the map with `with_hasher`.",
+            );
+        }
         if let Some(word) = RATTLE_WORDS.iter().find(|word| **word == text) {
             if self.seen_words.insert(word) {
                 self.push(

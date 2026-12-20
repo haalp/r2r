@@ -129,6 +129,17 @@ impl Manifest {
                 "the crate has more than one binary. A Rattle package holds one root, so only the first is ported.",
             ));
         }
+        for root in [&lib_root, &bin_root].into_iter().flatten() {
+            if !root.starts_with("src/") {
+                findings.push(Finding::new(
+                    "M010",
+                    Severity::Blocker,
+                    MANIFEST,
+                    0,
+                    format!("the crate's root is `{root}`, outside `src/`. Rattle reads a crate's code from `src/` only, so move it there. Nothing outside `src/` was scanned."),
+                ));
+            }
+        }
         if lib_root.is_some() && bin_root.is_some() {
             findings.push(Finding::new(
                 "M007",
