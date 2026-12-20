@@ -29,6 +29,12 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Features to turn on, besides the defaults.
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        /// Leave the default features off.
+        #[arg(long)]
+        no_default_features: bool,
     },
     /// Lay a Cargo crate out as a Rattle crate with its Bazel files.
     Port {
@@ -68,9 +74,14 @@ enum RootArg {
 /// 0: done, and the crate is ready. 2: scanned, but blocked. 1: an error.
 fn run() -> Result<ExitCode> {
     match Cli::parse().command {
-        Command::Scan { path, json } => {
+        Command::Scan {
+            path,
+            json,
+            features,
+            no_default_features,
+        } => {
             let manifest = Manifest::load(&path)?;
-            let scan = scan::scan_crate(&manifest)?;
+            let scan = scan::scan_crate_with(&manifest, &features, !no_default_features)?;
             if json {
                 println!("{}", report::json(&scan));
             } else {
@@ -93,7 +104,7 @@ fn run() -> Result<ExitCode> {
             force,
         } => {
             let manifest = Manifest::load(&path)?;
-            let scan = scan::scan_crate(&manifest)?;
+            let scan = scan::scan_crate_with(&manifest, &features, !no_default_features)?;
             let options = Options {
                 out,
                 rattle,

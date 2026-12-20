@@ -1,6 +1,6 @@
 # Rules
 
-Each rule comes from Rattle's own documentation at its initial release (`anthropics/rattle` at `3237c14`). Paths below are in that repository.
+Each rule comes from Rattle's own documentation at its initial release (`anthropics/rattle` at `3237c14`), or from a build with that compiler. Paths below are in that repository. "Build" means that a small crate with only that construct was built, and Rattle refused it; the accepted neighbors are in `tests/cli.rs`.
 
 ## From `Cargo.toml`
 
@@ -15,6 +15,7 @@ Each rule comes from Rattle's own documentation at its initial release (`anthrop
 | `M007` | Review | Both a library and a binary | same |
 | `M008` | Info | `tests/`, `benches/` or `examples/`, which are not ported | |
 | `M009` | Info | An optional dependency that the default features leave off | |
+| `M010` | Blocker | A crate root outside `src/` | `rattle/docs/REFERENCE.md`, "A crate" |
 
 ## From the source
 
@@ -33,11 +34,26 @@ Each rule comes from Rattle's own documentation at its initial release (`anthrop
 | `S010` | Blocker | `GlobalAlloc`, `#[global_allocator]`, `read_volatile` | same |
 | `S011` | Blocker | `std::process::Command`. The library can't start a process. | same |
 | `S013` | Review | Foreign code: an `extern` block, `#[no_mangle]`, `#[export_name]` | same, "Proofs of foreign code" |
-| `S014` | Blocker | A written `clone_from` | `rattle/tests/dialect/README.md`, "Limits" |
+| `S014` | Blocker | A written `final` method: `clone_from`, `ne`, `lt`, `le`, `gt`, `ge`, `max`, `min`, `clamp` | `rattle/tests/dialect/README.md`, "Limits", and build |
+| `S015` | Blocker | A raw pointer or `NonNull` to a slice, `str` or `dyn` | Build |
+| `S016` | Blocker | A trait impl for `OsStr`, `Path`, `CStr` or a `dyn`, and an associated type set to one of the first three | Build |
+| `S017` | Blocker | A `thread_local!` in a block that has a `use` of its own | Build |
 | `S030` | Info | A `cfg` that never holds on x86-64 Linux | `rattle/tests/dialect/README.md`, "Conditions" |
 | `S031` | Review | `target_feature`, which never holds | same |
 | `S032` | Review | `#![feature(..)]` | |
 | `S033` | Review | A glob import that brings unchecked library functions into scope | `rattle/tests/dialect/README.md`, "Gotchas in lookup" |
+| `S034` | Review | Unsafe blocks, once for each file. What Rattle can't prove by itself needs a handwritten proof. | Build |
+| `S035` | Review | `RandomState`. Rattle's `HashMap` hashes with `FoldState` unless told otherwise. | Build |
 | `S040` | Info | `ghost`, `requires`, `ensures` or `gen` as a name, which a `.rt` file can't spell | `rattle/tests/dialect/README.md`, "`.rs` files" |
 
-`S007` and `S008` are reviews when the item is under a `cfg`, and are dropped when the crate has a `macro_rules!` of that name.
+## Conditions
+
+A `cfg` is worked out where it can be: Rattle's target is x86-64 Linux, and the features come from `Cargo.toml` and `--features`.
+
+- What a false `cfg` marks is not scanned, since Rattle erases it first. That holds for a file whose `mod` line is under a false `cfg`, too.
+- Where a `cfg` depends on the build, as `test` does, `S007` and `S008` are reviews.
+- `S007` and `S008` are dropped when the crate has a `macro_rules!` of that name.
+
+## Set by `port`
+
+`port` writes `const_eval = True` when a constant, a static or a `const` block calls a function, or a macro's body declares a constant. Rattle then refuses the crate without it (build).

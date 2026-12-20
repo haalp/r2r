@@ -38,7 +38,7 @@ Stages 1 and 2 are deterministic and need no Rattle toolchain, so they run anywh
 Two details keep the false alarms down:
 
 - **Macros that the crate defines.** An attribute or a derive that Rust doesn't know is a procedural macro, unless the crate has a `macro_rules!` of that name. One file can't know that, so such uses are held back until all files are read.
-- **Code under a `cfg`.** Rattle erases what a false `cfg` marks before any other pass. So an unknown macro on such an item, or anywhere inside it, is a review and not a blocker.
+- **Code under a `cfg`.** Rattle erases what a false `cfg` marks before any other pass. The scanner works a `cfg` out from the features and Rattle's one target, and skips what is erased. Where a `cfg` depends on the build, an unknown macro under it is a review and not a blocker.
 
 ### 2. port
 
@@ -46,16 +46,16 @@ Two details keep the false alarms down:
 
 | File | Contents |
 |---|---|
-| `BUILD.bazel` | A `rattle_library` or `rattle_binary`, named after the crate, with `crate_edition`, `crate_features` and, for a `thread_local!`, `const_eval` |
+| `BUILD.bazel` | A `rattle_library` or `rattle_binary`, named after the crate, with `crate_edition`, `crate_features` and, when a constant calls a function, `const_eval` |
 | `MODULE.bazel` | A `local_path_override` to your checkout of Rattle |
 | `.bazelversion` | The version that Rattle pins |
 | `rust2rattle.json` | The scan, for the next stage |
 
 A Rattle package holds one crate. If the Cargo crate has both a library and a binary, `--root` chooses, and the other root stays behind.
 
-### 3. build (planned)
+### 3. build (done by hand, to be automated)
 
-Run `bazel build` on the ported crate and parse what Rattle prints: refused syntax, missing library methods, and goals that it couldn't prove. Each becomes a finding with the same shape as stage 1's. Each one that stage 1 missed is a candidate for a new static rule, so the scanner gets better with every crate.
+This was done by hand for 32 crates, and gave rules `S015` to `S017`, `S034`, `S035` and the `const_eval` detection. `docs/RESULTS.md` has the outcome. The plan is to automate it: run `bazel build` on the ported crate and parse what Rattle prints: refused syntax, missing library methods, and goals that it couldn't prove. Each becomes a finding with the same shape as stage 1's. Each one that stage 1 missed is a candidate for a new static rule, so the scanner gets better with every crate.
 
 This stage is also the test of the scanner. A crate that scans as ready and then fails to build is a bug here.
 
@@ -82,7 +82,9 @@ Rename a file from `.rs` to `.rt`, add `#![dialect(Rust)]`, and rename what a `.
 ## Known gaps
 
 - Code inside a macro's body or a macro call's arguments is not parsed, so a `static mut` there is missed.
-- A `cfg` is not evaluated. A blocker under a false `cfg` is still reported as a blocker, unless it is an unknown macro.
+- A blocker under a `cfg` that depends on the build, such as `cfg(test)`, is reported as a blocker, unless it is an unknown macro.
+- Open proof goals can't be predicted. Unsafe code usually leaves some, and safe code sometimes does: a loop, or a pointer to a generic function.
+- In an impl for `str`, a return type written as `Self::Owned` is refused, and no rule covers it yet (`heck`).
 - Attributes on statements, expressions and parameters are not checked.
 - Rattle's library lacks the rarer methods of the usual types. No rule covers that yet, since only a build can tell.
 - The rules follow Rattle's initial release (`3237c14`, 17 December 2026).

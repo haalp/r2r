@@ -70,16 +70,32 @@ Then, on x86-64 Linux with Rattle built, `bazel build //:itoa` proves the crate 
 |---|---|
 | `scan`: blockers, reviews and notes from the manifest and the source | Works |
 | `port`: a Rattle crate with its Bazel files | Works |
-| `build`: run Rattle and turn its errors into findings | Planned |
+| `build`: run Rattle and turn its errors into findings | Done by hand once, not automated |
 | `fix`: an agent removes blockers, with `cargo test` as the referee | Planned |
 | `lift`: `.rs` to `.rt` with `#![dialect(Rust)]` | Planned |
 | `deps`: port a whole dependency graph into one Bazel module | Planned |
 
-What has been checked so far:
+## Checked against real Rattle builds
 
-- The scanner finds no blocker in any of the 132 crates with a `.rs` root in Rattle's own tests and examples, which Rattle's compiler accepts.
-- It has run over 15 published crates, from `cfg-if` to `syn`.
-- **No ported crate has been built with Rattle yet.** Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of memory, and that has not been done for this project. Until it has, "ready" means only that no known rule fired.
+The compiler was bootstrapped from source (`anthropics/rattle` at `3237c14`), and 32 published crates were ported and built with it. [docs/RESULTS.md](docs/RESULTS.md) has every crate.
+
+| What `scan` said | Crates | What Rattle did |
+|---|---|---|
+| Blocked | 5 | All 5 failed to compile, at the lines that `scan` named |
+| Ready | 27 | 24 compiled, 3 did not |
+
+Of the 24 that compiled:
+
+- **9 were proved in full**, tests included, with no change to their source: `adler2`, `cfg-if`, `equivalent`, `fastrand`, `nohash-hasher`, `rustc-hash`, `static_assertions`, `strsim`, `unicode-xid`.
+- **7 had their library proved**, and only their tests failed, mostly on dev-dependencies (rule `M004`).
+- **8 were left with open proof goals**. All but one have unsafe code, which `scan` reports as a review (rule `S034`).
+
+The 3 that `scan` missed fail on gaps in Rattle's library and compiler that no static rule covers yet. So "ready" means that no known rule fired, and a build is still the test.
+
+Two more checks:
+
+- A ported binary, [tests/fixtures/clean](tests/fixtures/clean), was proved, and it prints the same output as the Cargo build.
+- The scanner finds no blocker in any of the 132 crates with a `.rs` root in Rattle's own tests and examples.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the stages to come.
 

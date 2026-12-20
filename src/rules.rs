@@ -144,13 +144,20 @@ pub struct FileScan {
     pub findings: Vec<Finding>,
     pub pending: Vec<(String, Finding)>,
     pub declared_macros: Vec<String>,
-    /// Modules declared as `#[cfg(..)] mod name;`, whose files are conditional.
-    pub cfg_modules: Vec<String>,
+    /// Modules declared as `#[cfg(..)] mod name;`, with whether the `cfg` is
+    /// known to be false. Their files are erased or conditional with them.
+    pub cfg_modules: Vec<(String, bool)>,
     pub needs_const_eval: bool,
     pub stats: Stats,
 }
 
+/// Scans a file with no feature turned on.
 pub fn scan_file(relative: &str, source: &str) -> FileScan {
+    scan_file_with(relative, source, &BTreeSet::new())
+}
+
+/// Scans a file, given the crate's features that are on.
+pub fn scan_file_with(relative: &str, source: &str, features: &BTreeSet<String>) -> FileScan {
     let mut scan = FileScan::default();
     scan.stats.files = 1;
     scan.stats.lines = source.lines().count();
@@ -170,6 +177,7 @@ pub fn scan_file(relative: &str, source: &str) -> FileScan {
     };
 
     let mut visitor = Visitor {
+        features,
         file: relative,
         scan,
         seen_words: BTreeSet::new(),
@@ -274,7 +282,76 @@ fn tokens_declare_constant(tokens: proc_macro2::TokenStream) -> bool {
     false
 }
 
+/// What is known of a `cfg` before the build: Rattle's target is fixed, and
+/// the features come from the manifest. `None` means it depends on the build,
+/// as `test` and `debug_assertions` do.
+fn eval_cfg(meta: &Meta, features: &BTreeSet<String>) -> Option<bool> {
+    match meta {
+        Meta::Path(path) => match path.get_ident()?.to_string().as_str() {
+            "unix" => Some(true),
+            "windows" => Some(false),
+            _ => None,
+        },
+        Meta::NameValue(pair) => {
+            let key = pair.path.get_ident()?.to_string();
+            let Expr::Lit(literal) = &pair.value else {
+                return None;
+            };
+            let Lit::Str(text) = &literal.lit else {
+                return None;
+            };
+            let value = text.value();
+            match key.as_str() {
+                "feature" => Some(features.contains(&value)),
+                "target_os" => Some(value == "linux"),
+                "target_arch" => Some(value == "x86_64"),
+                "target_family" => Some(value == "unix"),
+                "target_pointer_width" => Some(value == "64"),
+                "target_endian" => Some(value == "little"),
+                "target_feature" => Some(false),
+                _ => None,
+            }
+        }
+        Meta::List(list) => {
+            let inner = list
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .ok()?;
+            let mut parts = inner.iter().map(|meta| eval_cfg(meta, features));
+            match list.path.get_ident()?.to_string().as_str() {
+                "all" => parts
+                    .try_fold(Some(true), |all, part| match (all, part) {
+                        (_, Some(false)) => Err(()),
+                        (Some(true), Some(true)) => Ok(Some(true)),
+                        _ => Ok(None),
+                    })
+                    .unwrap_or(Some(false)),
+                "any" => parts
+                    .try_fold(Some(false), |any, part| match (any, part) {
+                        (_, Some(true)) => Err(()),
+                        (Some(false), Some(false)) => Ok(Some(false)),
+                        _ => Ok(None),
+                    })
+                    .unwrap_or(Some(true)),
+                "not" => parts.next()?.map(|value| !value),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The verdict on an item's `cfg` attributes together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// No `cfg`, or all known to hold.
+    Open,
+    /// Depends on the build.
+    Unknown,
+    /// Known to be false, so Rattle erases the item before checking it.
+    Erased,
+}
+
 struct Visitor<'a> {
+    features: &'a BTreeSet<String>,
     file: &'a str,
     scan: FileScan,
     seen_words: BTreeSet<&'static str>,
@@ -486,8 +563,13 @@ impl Visitor<'_> {
                     return;
                 };
                 let mut parts = parts.iter();
+                let mut holds = None;
                 if let Some(condition) = parts.next() {
                     self.check_cfg(condition);
+                    holds = eval_cfg(condition, self.features);
+                }
+                if holds == Some(false) {
+                    return;
                 }
                 for applied in parts {
                     if let Meta::List(list) = applied {
@@ -495,9 +577,8 @@ impl Visitor<'_> {
                             if let Ok(derives) = list
                                 .parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
                             {
-                                // A derive inside a cfg_attr is conditional by construction.
                                 for derive in &derives {
-                                    self.check_derive(derive, true);
+                                    self.check_derive(derive, conditional || holds.is_none());
                                 }
                             }
                         }
@@ -551,7 +632,7 @@ impl Visitor<'_> {
     }
 
     fn check_attributes(&mut self, attributes: &[Attribute], on_enum: bool) {
-        let conditional = self.cfg_depth > 0 || has_cfg(attributes);
+        let conditional = self.cfg_depth > 0 || gate(attributes, self.features) == Gate::Unknown;
         for attribute in attributes {
             self.check_attribute(attribute, on_enum, conditional);
         }
@@ -634,8 +715,20 @@ impl Visitor<'_> {
     }
 }
 
-fn has_cfg(attributes: &[Attribute]) -> bool {
-    attributes.iter().any(|a| a.path().is_ident("cfg"))
+fn gate(attributes: &[Attribute], features: &BTreeSet<String>) -> Gate {
+    let mut verdict = Gate::Open;
+    for attribute in attributes.iter().filter(|a| a.path().is_ident("cfg")) {
+        let known = attribute
+            .parse_args::<Meta>()
+            .ok()
+            .and_then(|meta| eval_cfg(&meta, features));
+        match known {
+            Some(false) => return Gate::Erased,
+            Some(true) => {}
+            None => verdict = Gate::Unknown,
+        }
+    }
+    verdict
 }
 
 fn join(prefix: &str, segment: &str) -> String {
@@ -659,8 +752,12 @@ fn path_text(path: &syn::Path) -> String {
 
 impl<'ast> Visit<'ast> for Visitor<'_> {
     fn visit_file(&mut self, file: &'ast syn::File) {
+        let gate = gate(&file.attrs, self.features);
+        if gate == Gate::Erased {
+            return;
+        }
         self.check_attributes(&file.attrs, false);
-        let conditional = has_cfg(&file.attrs);
+        let conditional = gate == Gate::Unknown;
         self.cfg_depth += usize::from(conditional);
         for item in &file.items {
             self.visit_item(item);
@@ -688,14 +785,27 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             syn::Item::Use(i) => &i.attrs,
             _ => &[],
         };
-        self.check_attributes(attributes, on_enum);
-        // What is inside an item under a `cfg` is under it too.
-        let conditional = has_cfg(attributes);
+        let gate = gate(attributes, self.features);
         if let syn::Item::Mod(module) = item {
-            if conditional && module.content.is_none() {
-                self.scan.cfg_modules.push(module.ident.to_string());
+            if gate != Gate::Open && module.content.is_none() {
+                self.scan
+                    .cfg_modules
+                    .push((module.ident.to_string(), gate == Gate::Erased));
             }
         }
+        // Rattle erases what a false `cfg` marks before any other pass, so only
+        // the note on the condition itself is kept.
+        if gate == Gate::Erased {
+            for attribute in attributes.iter().filter(|a| a.path().is_ident("cfg")) {
+                if let Ok(meta) = attribute.parse_args::<Meta>() {
+                    self.check_cfg(&meta);
+                }
+            }
+            return;
+        }
+        self.check_attributes(attributes, on_enum);
+        // What is inside an item under a `cfg` is under it too.
+        let conditional = gate == Gate::Unknown;
         self.cfg_depth += usize::from(conditional);
         visit::visit_item(self, item);
         self.cfg_depth -= usize::from(conditional);
@@ -705,16 +815,25 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     // an enum from a struct. Those on fields, variants, methods and statements
     // are reached here instead.
     fn visit_field(&mut self, field: &'ast syn::Field) {
+        if gate(&field.attrs, self.features) == Gate::Erased {
+            return;
+        }
         self.check_attributes(&field.attrs, false);
         visit::visit_field(self, field);
     }
 
     fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if gate(&variant.attrs, self.features) == Gate::Erased {
+            return;
+        }
         self.check_attributes(&variant.attrs, false);
         visit::visit_variant(self, variant);
     }
 
     fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
+        if gate(&function.attrs, self.features) == Gate::Erased {
+            return;
+        }
         self.check_attributes(&function.attrs, false);
         self.scan.stats.functions += 1;
         if function.attrs.iter().any(|a| a.path().is_ident("test")) {
@@ -724,6 +843,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     }
 
     fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
+        if gate(&function.attrs, self.features) == Gate::Erased {
+            return;
+        }
         self.check_attributes(&function.attrs, false);
         self.scan.stats.functions += 1;
         visit::visit_trait_item_fn(self, function);

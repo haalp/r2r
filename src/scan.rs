@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::finding::{Finding, Severity};
 use crate::manifest::Manifest;
-use crate::rules::{scan_file, FileScan, Stats};
+use crate::rules::{scan_file_with, FileScan, Stats};
 
 /// The result of scanning one crate.
 #[derive(Debug, Clone, Serialize)]
@@ -46,7 +46,18 @@ pub fn relative(dir: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Scans a crate with its default features on.
 pub fn scan_crate(manifest: &Manifest) -> Result<Scan> {
+    scan_crate_with(manifest, &[], true)
+}
+
+/// Scans a crate with the given features on, besides the defaults if asked.
+pub fn scan_crate_with(manifest: &Manifest, requested: &[String], default: bool) -> Result<Scan> {
+    let features: BTreeSet<String> = manifest
+        .enabled_features(requested, default)
+        .into_iter()
+        .collect();
+    let features = &features;
     let dir = &manifest.dir;
     let files = source_files(dir);
 
@@ -58,7 +69,7 @@ pub fn scan_crate(manifest: &Manifest) -> Result<Scan> {
             let source = fs::read_to_string(path)
                 .with_context(|| format!("can't read {}", path.display()))?;
             let name = relative(dir, path);
-            let scan = scan_file(&name, &source);
+            let scan = scan_file_with(&name, &source, features);
             Ok((name, scan))
         })
         .collect::<Result<_>>()?;
@@ -67,15 +78,21 @@ pub fn scan_crate(manifest: &Manifest) -> Result<Scan> {
     // every file below it. The declaration is in another file, so this is
     // worked out once all files are read.
     let mut conditional: Vec<String> = Vec::new();
+    let mut erased: Vec<String> = Vec::new();
     for (name, scan) in &scans {
         let folder = module_folder(name);
-        for module in &scan.cfg_modules {
-            conditional.push(format!("{folder}{module}.rs"));
-            conditional.push(format!("{folder}{module}/"));
+        for (module, is_erased) in &scan.cfg_modules {
+            let list = if *is_erased {
+                &mut erased
+            } else {
+                &mut conditional
+            };
+            list.push(format!("{folder}{module}.rs"));
+            list.push(format!("{folder}{module}/"));
         }
     }
-    let is_conditional = |file: &str| {
-        conditional.iter().any(|prefix| {
+    let under = |list: &[String], file: &str| {
+        list.iter().any(|prefix| {
             file == prefix || (prefix.ends_with('/') && file.starts_with(prefix.as_str()))
         })
     };
@@ -90,9 +107,13 @@ pub fn scan_crate(manifest: &Manifest) -> Result<Scan> {
     let mut needs_const_eval = false;
     for (name, scan) in &scans {
         stats.add(&scan.stats);
+        // A file whose module is under a false `cfg` is never checked by Rattle.
+        if under(&erased, name) {
+            continue;
+        }
         needs_const_eval |= scan.needs_const_eval;
         findings.extend(scan.findings.iter().cloned());
-        let in_cfg_module = is_conditional(name);
+        let in_cfg_module = under(&conditional, name);
         findings.extend(
             scan.pending
                 .iter()

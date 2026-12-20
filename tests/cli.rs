@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rust2rattle::finding::Severity;
 use rust2rattle::manifest::Manifest;
 use rust2rattle::port::{self, Options, Root};
-use rust2rattle::rules::scan_file;
+use rust2rattle::rules::{scan_file, scan_file_with};
 use rust2rattle::scan::{scan_crate, Scan};
 
 fn fixture(name: &str) -> PathBuf {
@@ -146,24 +146,33 @@ fn a_macro_rules_of_the_same_name_clears_a_derive() {
 }
 
 #[test]
-fn a_macro_under_a_cfg_is_a_review_and_not_a_blocker() {
-    let scan = scan_file(
-        "src/lib.rs",
-        "#[cfg(feature = \"serde\")]\n#[derive(Serialize)]\nstruct A;\n#[cfg_attr(feature = \"serde\", derive(Deserialize))]\nstruct B;\n#[derive(Serialize)]\nstruct C;\n",
-    );
-    let found: Vec<_> = scan
-        .pending
-        .iter()
-        .map(|(_, f)| (f.severity, f.line))
-        .collect();
+fn a_cfg_decides_what_a_macro_under_it_is() {
+    let source = "#[cfg(feature = \"serde\")]\n#[derive(Serialize)]\nstruct A;\n#[cfg_attr(feature = \"serde\", derive(Deserialize))]\nstruct B;\n#[cfg(test)]\n#[derive(Arbitrary)]\nstruct C;\n#[derive(Serialize)]\nstruct D;\n";
+    let found = |features: &[&str]| -> Vec<(Severity, usize)> {
+        let features = features.iter().map(|f| f.to_string()).collect();
+        scan_file_with("src/lib.rs", source, &features)
+            .pending
+            .iter()
+            .map(|(_, f)| (f.severity, f.line))
+            .collect()
+    };
+    // With the feature off, Rattle erases A and B's derive. `test` depends on the build.
+    assert_eq!(found(&[]), [(Severity::Review, 7), (Severity::Blocker, 9)]);
     assert_eq!(
-        found,
+        found(&["serde"]),
         [
-            (Severity::Review, 2),
-            (Severity::Review, 4),
-            (Severity::Blocker, 6)
+            (Severity::Blocker, 2),
+            (Severity::Blocker, 4),
+            (Severity::Review, 7),
+            (Severity::Blocker, 9)
         ]
     );
+}
+
+#[test]
+fn what_a_false_cfg_marks_is_not_scanned() {
+    assert_eq!(blockers("#[cfg(windows)]\nstatic mut A: u8 = 0;\n#[cfg(not(unix))]\nunion B { a: u8 }\n#[cfg(all(unix, target_feature = \"avx2\"))]\nmod m { static mut C: u8 = 0; }"), []);
+    assert_eq!(blockers("#[cfg(unix)]\nstatic mut A: u8 = 0;\n#[cfg(any(windows, target_os = \"linux\"))]\nunion B { a: u8 }"), [("S001", 1), ("S002", 3)]);
 }
 
 #[test]
@@ -209,7 +218,7 @@ fn an_optional_dependency_blocks_only_when_a_default_feature_turns_it_on() {
 fn what_is_inside_a_cfg_module_is_conditional_too() {
     let scan = scan_file(
         "src/lib.rs",
-        "mod m {\n    #![cfg(feature = \"x\")]\n    #[potted]\n    pub struct Lemon;\n}\n#[potted]\nstruct Lime;\n",
+        "mod m {\n    #![cfg(test)]\n    #[potted]\n    pub struct Lemon;\n}\n#[potted]\nstruct Lime;\n",
     );
     let found: Vec<_> = scan
         .pending
