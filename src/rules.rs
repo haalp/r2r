@@ -257,6 +257,8 @@ pub fn scan_file_with(relative: &str, source: &str, features: &BTreeSet<String>)
         first_unsafe: 0,
         local_uses: Vec::new(),
         seen_random_state: false,
+        generic_impl: false,
+        type_parameters: Vec::new(),
     };
     visitor.visit_file(&file);
     let mut scan = visitor.scan;
@@ -276,6 +278,13 @@ pub fn scan_file_with(relative: &str, source: &str, features: &BTreeSet<String>)
 }
 
 /// Whether a type has no size of its own: a slice, a `dyn`, or `str` and its kin.
+fn parameters_of(generics: &syn::Generics) -> Vec<String> {
+    generics
+        .type_params()
+        .map(|p| p.ident.to_string())
+        .collect()
+}
+
 fn is_unsized(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Slice(_) | syn::Type::TraitObject(_) => true,
@@ -352,7 +361,7 @@ pub(crate) fn block_uses(block: &syn::Block) -> BTreeMap<String, String> {
     names
 }
 
-fn collect_use(prefix: &str, tree: &syn::UseTree, names: &mut BTreeMap<String, String>) {
+pub(crate) fn collect_use(prefix: &str, tree: &syn::UseTree, names: &mut BTreeMap<String, String>) {
     let join = |name: &str| {
         if prefix.is_empty() {
             name.to_owned()
@@ -552,6 +561,10 @@ struct Visitor<'a> {
     /// For each enclosing block, the names that its own `use`s bring in.
     local_uses: Vec<BTreeMap<String, String>>,
     seen_random_state: bool,
+    /// Whether the enclosing impl has type parameters.
+    generic_impl: bool,
+    /// The type parameters in scope of the enclosing trait or impl.
+    type_parameters: Vec<String>,
 }
 
 impl Visitor<'_> {
@@ -639,7 +652,7 @@ impl Visitor<'_> {
             }
         }
         // The library's own `AsRef` and `Borrow` take such arguments.
-        if ["PartialEq", "PartialOrd"].contains(&name.as_str()) {
+        if !["AsRef", "AsMut", "Borrow"].contains(&name.as_str()) {
             if let syn::PathArguments::AngleBracketed(arguments) = &last.arguments {
                 for argument in &arguments.args {
                     if let syn::GenericArgument::Type(ty) = argument {
@@ -654,6 +667,39 @@ impl Visitor<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// A constant that is computed from a type parameter, or in a trait from `Self`.
+    /// Only passing on a bound's constant as it is works.
+    fn check_generic_const(&mut self, name: &proc_macro2::Ident, value: &Expr) {
+        struct Mentions<'a>(&'a [String], bool);
+        impl<'ast> Visit<'ast> for Mentions<'_> {
+            fn visit_path(&mut self, path: &'ast syn::Path) {
+                if let Some(first) = path.segments.first() {
+                    let first = first.ident.to_string();
+                    self.1 |=
+                        (first == "Self" && path.segments.len() > 1) || self.0.contains(&first);
+                }
+                visit::visit_path(self, path);
+            }
+            fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+                self.1 |= ty.path.is_ident("Self");
+                visit::visit_type_path(self, ty);
+            }
+        }
+        if matches!(value, Expr::Path(_) | Expr::Lit(_)) {
+            return;
+        }
+        let mut mentions = Mentions(&self.type_parameters, false);
+        mentions.visit_expr(value);
+        if mentions.1 {
+            self.push(
+                "S021",
+                Severity::Blocker,
+                name.span(),
+                format!("the constant `{name}` is computed from a generic parameter, which is refused. Make it a function."),
+            );
         }
     }
 
@@ -1155,6 +1201,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
         self.scan.needs_const_eval |= has_call(&item.expr);
+        if self.generic_impl {
+            self.check_generic_const(&item.ident, &item.expr);
+        }
         visit::visit_impl_item_const(self, item);
     }
 
@@ -1219,7 +1268,23 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         visit::visit_item_union(self, item);
     }
 
+    fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+        if let Some((_, value)) = &item.default {
+            self.scan.needs_const_eval |= has_call(value);
+            self.check_generic_const(&item.ident, value);
+        }
+        visit::visit_trait_item_const(self, item);
+    }
+
     fn visit_item_foreign_mod(&mut self, block: &'ast syn::ItemForeignMod) {
+        if block.unsafety.is_none() {
+            self.push(
+                "S023",
+                Severity::Blocker,
+                block.span(),
+                "what an `extern` block declares is assumed, so Rattle wants `unsafe extern`.",
+            );
+        }
         let has_static = block
             .items
             .iter()
@@ -1261,7 +1326,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         self.scan
             .declared_macros
             .push(format!("trait {}", item.ident));
+        let outer = std::mem::replace(&mut self.type_parameters, parameters_of(&item.generics));
         visit::visit_item_trait(self, item);
+        self.type_parameters = outer;
     }
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
@@ -1330,7 +1397,11 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 }
             }
         }
+        let outer = (self.generic_impl, std::mem::take(&mut self.type_parameters));
+        self.type_parameters = parameters_of(&block.generics);
+        self.generic_impl = !self.type_parameters.is_empty();
         visit::visit_item_impl(self, block);
+        (self.generic_impl, self.type_parameters) = outer;
     }
 
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
@@ -1413,6 +1484,12 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 invocation.span(),
                 format!("`{name}!` is not supported. Rattle has its own `asm fn`, whose machine code is verified against a contract."),
             ),
+            "include" => self.push(
+                "S020",
+                Severity::Blocker,
+                invocation.span(),
+                "Rattle has no `include!`. Write the file's contents in its place.",
+            ),
             "include_bytes" => self.push(
                 "S006",
                 Severity::Blocker,
@@ -1445,6 +1522,14 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
         let text = ident.to_string();
         let text = text.strip_prefix("r#").unwrap_or(&text);
+        if text == "ONCE_INIT" {
+            self.push(
+                "S024",
+                Severity::Blocker,
+                ident.span(),
+                "Rattle's library has no `ONCE_INIT`. Write `Once::new()`.",
+            );
+        }
         if text == "RandomState" && !self.seen_random_state {
             self.seen_random_state = true;
             self.push(

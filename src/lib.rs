@@ -7,6 +7,7 @@
 
 pub mod bold;
 pub mod cargo;
+pub mod cut;
 pub mod expand;
 pub mod finding;
 pub mod fix;
@@ -16,4 +17,5 @@ pub mod port;
 pub mod report;
 pub mod rules;
 pub mod scan;
+pub mod steps;
 pub mod tree;

@@ -80,11 +80,16 @@ impl Cargo {
 
     /// Cargo's JSON messages about this package alone.
     fn messages(&self) -> Result<Vec<Value>> {
+        self.messages_with(&[])
+    }
+
+    fn messages_with(&self, more: &[&str]) -> Result<Vec<Value>> {
         let here = fs::canonicalize(&self.dir)?;
         let marker = format!("path+file://{}#", here.display());
         let output = self
             .command("check")
             .arg("--message-format=json")
+            .args(more)
             .output()
             .context("can't run cargo")?;
         Ok(lines_of_json(&output)
@@ -156,12 +161,18 @@ impl Cargo {
         Ok(files)
     }
 
-    /// Where rustc would delete an unused import: file, byte range and replacement.
-    pub fn unused_imports(&self) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
+    /// What rustc suggests for one of its lints: file, byte range and replacement.
+    pub fn suggestions(
+        &self,
+        lint: &str,
+    ) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
         let mut found = Vec::new();
-        for message in self.messages()? {
+        // Rattle parses the code for tests too, so a lint is followed there as well.
+        let mut messages = self.messages()?;
+        messages.extend(self.messages_with(&["--lib", "--tests"])?);
+        for message in messages {
             let message = &message["message"];
-            if message["code"]["code"] != "unused_imports" {
+            if message["code"]["code"] != lint {
                 continue;
             }
             for child in message["children"].as_array().into_iter().flatten() {

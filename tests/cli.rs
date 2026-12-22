@@ -670,3 +670,29 @@ fn a_static_mut_becomes_a_cell() {
 fn code_for_tests_does_not_block() {
     assert_eq!(blockers("#[cfg(test)]\nmod tests { static mut A: u8 = 0; }\n#[test]\nfn t() { static mut B: u8 = 0; }\n#[cfg(not(test))]\nmod m { static mut C: u8 = 0; }"), [("S001", 6)]);
 }
+
+#[test]
+fn a_constant_computed_from_a_generic_parameter_is_a_blocker() {
+    assert_eq!(
+        blockers("trait F {\n const A: u32;\n const B: u32 = Self::A - 1;\n}"),
+        [("S021", 3)]
+    );
+    assert_eq!(
+        blockers("impl<V: T> One<V> {\n const L: usize = 4 * V::BYTES;\n}"),
+        [("S021", 2)]
+    );
+    // Accepted: a literal, a bound's constant as it is, and an impl with no parameters.
+    assert_eq!(blockers("trait F { const A: u32 = 3; } impl<V: T> F for One<V> { const A: u32 = V::A; } impl F for u8 { const A: u32 = 1 + Self::X; }"), []);
+}
+
+#[test]
+fn a_place_is_read_from_each_refusal_and_not_from_open_goals() {
+    let log = "error: `f` has goals that proofs/ doesn't answer\n --> a/src/lib.rs:1:2\n  |\nerror: this has no size\n   --> b/src/lib.rs:30:4\n   |\nnote: in the macro call at b/src/m.rs:7:1\n";
+    assert_eq!(
+        r2r::cut::places(log),
+        [
+            ("b/src/lib.rs".to_owned(), 30),
+            ("b/src/m.rs".to_owned(), 7)
+        ]
+    );
+}

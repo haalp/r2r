@@ -1,0 +1,376 @@
+//! Fixes that touch a crate as a whole, each kept only if Cargo accepts it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::ops::Range;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use proc_macro2::{TokenStream, TokenTree};
+use syn::spanned::Spanned;
+
+use crate::cargo::{Cargo, Undo};
+use crate::finding::Severity;
+use crate::manifest::Manifest;
+use crate::pin::replace;
+use crate::scan::{source_files, Scan};
+
+pub(crate) type Scanner<'a> = dyn Fn(&Manifest) -> Result<Scan> + 'a;
+
+type Edits = Vec<(Range<usize>, String)>;
+
+/// The steps to take before any other edit.
+pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
+    let mut done = Vec::new();
+    if follow_lint(cargo, "bare_trait_objects")? {
+        done.push("S025 wrote `dyn` where an old edition leaves it out".to_owned());
+    }
+    done.extend(inline_module_macros(cargo)?);
+    Ok(done)
+}
+
+/// Does what rustc suggests for a lint. Returns whether anything changed.
+pub(crate) fn follow_lint(cargo: &Cargo, lint: &str) -> Result<bool> {
+    let mut by_file: BTreeMap<PathBuf, Edits> = BTreeMap::new();
+    for (path, range, text) in cargo.suggestions(lint)? {
+        if path.starts_with(cargo.dir.join("src")) {
+            by_file.entry(path).or_default().push((range, text));
+        }
+    }
+    if by_file.is_empty() {
+        return Ok(false);
+    }
+    let mut undo = Undo::default();
+    for (path, edits) in by_file {
+        let source = fs::read_to_string(&path)?;
+        undo.write(&path, replace(&source, edits))?;
+    }
+    if cargo.check().is_err() {
+        undo.undo()?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn is_punct(tree: Option<&TokenTree>, c: char) -> bool {
+    matches!(tree, Some(TokenTree::Punct(p)) if p.as_char() == c)
+}
+
+/// A macro with no arguments whose body has a `mod name;` is written out where
+/// it is called. Rattle finds a module's file only from the crate's own text.
+fn inline_module_macros(cargo: &Cargo) -> Result<Vec<String>> {
+    let mut bodies: BTreeMap<String, String> = BTreeMap::new();
+    let files = source_files(&cargo.dir);
+    for path in &files {
+        let source = fs::read_to_string(path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        for item in &file.items {
+            let syn::Item::Macro(item) = item else {
+                continue;
+            };
+            let Some(name) = item
+                .ident
+                .as_ref()
+                .filter(|_| item.mac.path.is_ident("macro_rules"))
+            else {
+                continue;
+            };
+            let trees: Vec<TokenTree> = item.mac.tokens.clone().into_iter().collect();
+            // `() => { .. }`, and nothing after it but a semicolon.
+            let [TokenTree::Group(pattern), _, _, TokenTree::Group(body), rest @ ..] = &trees[..]
+            else {
+                continue;
+            };
+            if pattern.stream().is_empty() && rest.len() <= 1 && has_module(body.stream()) {
+                let range = body.span_open().byte_range().end..body.span_close().byte_range().start;
+                bodies.insert(name.to_string(), source[range].to_owned());
+            }
+        }
+    }
+    let mut done = Vec::new();
+    for (name, body) in bodies {
+        let mut undo = Undo::default();
+        let mut calls = 0;
+        for path in &files {
+            let source = fs::read_to_string(path)?;
+            let Ok(file) = syn::parse_file(&source) else {
+                continue;
+            };
+            let edits: Edits = file
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Macro(call) if call.mac.path.is_ident(name.as_str()) => {
+                        Some((item.span().byte_range(), body.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            calls += edits.len();
+            if !edits.is_empty() {
+                undo.write(path, replace(&source, edits))?;
+            }
+        }
+        if calls == 1 && cargo.check().is_ok() {
+            done.push(format!("S022 wrote out `{name}!`, which declares modules"));
+        } else {
+            undo.undo()?;
+        }
+    }
+    Ok(done)
+}
+
+fn has_module(tokens: TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    trees.windows(3).any(|w| {
+        matches!(&w[0], TokenTree::Ident(i) if i == "mod")
+            && matches!(&w[1], TokenTree::Ident(_))
+            && is_punct(Some(&w[2]), ';')
+    })
+}
+
+/// Makes a function of each associated constant that is computed from a generic
+/// parameter: its declarations, its definitions, and every use as `..::NAME`.
+pub(crate) fn constants(cargo: &Cargo, scan: &Scanner) -> Result<Vec<String>> {
+    let blocked = || -> Result<BTreeSet<String>> {
+        Ok(scan(&Manifest::load(&cargo.dir)?)?
+            .findings
+            .iter()
+            .filter(|f| f.rule == "S021" && f.severity == Severity::Blocker)
+            .filter_map(|f| f.message.split('`').nth(1).map(str::to_owned))
+            .collect())
+    };
+    let mut names = blocked()?;
+    let mut done = Vec::new();
+    if !names.is_empty() && push_down(cargo, &names)? {
+        let left = blocked()?;
+        let moved: BTreeSet<String> = names.difference(&left).cloned().collect();
+        if !moved.is_empty() {
+            done.push(
+                says(&moved).replace("made functions of", "moved from the trait to its impls"),
+            );
+        }
+        names = left;
+    }
+    if names.is_empty() {
+        return Ok(done);
+    }
+    // One constant is often computed from another, so all of them go first.
+    if convert(cargo, &names)? {
+        done.push(says(&names));
+        return Ok(done);
+    }
+    for name in names {
+        let one = BTreeSet::from([name]);
+        if convert(cargo, &one)? {
+            done.push(says(&one));
+        }
+    }
+    Ok(done)
+}
+
+/// Writes a trait's computed constants out in each impl instead. There `Self` is
+/// a type that is known, unless the impl is generic itself. The API stays as it was.
+fn push_down(cargo: &Cargo, names: &BTreeSet<String>) -> Result<bool> {
+    // By trait: each constant's name and its text.
+    let mut defaults: Defaults = BTreeMap::new();
+    let mut undo = Undo::default();
+    let files = source_files(&cargo.dir);
+    for path in &files {
+        let source = fs::read_to_string(path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        let mut traits = Traits {
+            source: &source,
+            names,
+            defaults: &mut defaults,
+            edits: Vec::new(),
+        };
+        syn::visit::Visit::visit_file(&mut traits, &file);
+        let edits = traits.edits;
+        if !edits.is_empty() {
+            undo.write(path, replace(&source, edits))?;
+        }
+    }
+    if defaults.is_empty() {
+        return Ok(false);
+    }
+    for path in &files {
+        let source = fs::read_to_string(path)?;
+        let Ok(tokens) = source.parse::<TokenStream>() else {
+            continue;
+        };
+        let mut edits = Vec::new();
+        add_to_impls(tokens, &defaults, &mut edits);
+        if !edits.is_empty() {
+            undo.write(path, replace(&source, edits))?;
+        }
+    }
+    if cargo.check().is_ok() {
+        return Ok(true);
+    }
+    undo.undo()?;
+    Ok(false)
+}
+
+type Defaults = BTreeMap<String, Vec<(String, String)>>;
+
+struct Traits<'a> {
+    source: &'a str,
+    names: &'a BTreeSet<String>,
+    defaults: &'a mut Defaults,
+    edits: Edits,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for Traits<'_> {
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        for inner in &item.items {
+            let syn::TraitItem::Const(constant) = inner else {
+                continue;
+            };
+            let name = constant.ident.to_string();
+            let Some((equals, value)) = &constant.default else {
+                continue;
+            };
+            if !self.names.contains(&name) {
+                continue;
+            }
+            let ty = &self.source[constant.ty.span().byte_range()];
+            let text = &self.source[value.span().byte_range()];
+            self.defaults
+                .entry(item.ident.to_string())
+                .or_default()
+                .push((name.clone(), format!("const {name}: {ty} = {text};")));
+            let end = value.span().byte_range().end;
+            self.edits
+                .push((equals.span().byte_range().start..end, String::new()));
+        }
+    }
+}
+
+/// Finds `impl .. Trait for .. { .. }` in plain tokens, so also in a macro's rules.
+fn add_to_impls(tokens: TokenStream, defaults: &Defaults, edits: &mut Edits) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => add_to_impls(group.stream(), defaults, edits),
+            TokenTree::Ident(word) if word == "impl" => {
+                let mut of = None;
+                for later in index + 1..trees.len() {
+                    match &trees[later] {
+                        TokenTree::Ident(word) if word == "for" && of.is_none() => {
+                            if let Some(TokenTree::Ident(name)) = trees.get(later - 1) {
+                                of = defaults.get(&name.to_string());
+                            }
+                        }
+                        TokenTree::Group(body)
+                            if body.delimiter() == proc_macro2::Delimiter::Brace =>
+                        {
+                            // Only what the impl declares, not what it uses.
+                            let inside: Vec<TokenTree> = body.stream().into_iter().collect();
+                            let written: BTreeSet<String> = inside
+                                .windows(2)
+                                .filter_map(|pair| match pair {
+                                    [TokenTree::Ident(word), TokenTree::Ident(name)]
+                                        if word == "const" =>
+                                    {
+                                        Some(name.to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            let missing: String = of
+                                .into_iter()
+                                .flatten()
+                                .filter(|(name, _)| !written.contains(name))
+                                .map(|(_, text)| format!("    {text}\n"))
+                                .collect();
+                            if !missing.is_empty() {
+                                let end = body.span_close().byte_range().start;
+                                edits.push((end..end, missing));
+                            }
+                            break;
+                        }
+                        TokenTree::Punct(p) if p.as_char() == ';' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn says(names: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    format!(
+        "S021 made functions of the constants `{}`",
+        names.join("`, `")
+    )
+}
+
+fn convert(cargo: &Cargo, names: &BTreeSet<String>) -> Result<bool> {
+    let mut undo = Undo::default();
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(tokens) = source.parse::<TokenStream>() else {
+            continue;
+        };
+        let mut edits = Vec::new();
+        constants_in(tokens, names, &mut edits);
+        if !edits.is_empty() {
+            undo.write(&path, replace(&source, edits))?;
+        }
+    }
+    if cargo.check().is_ok() {
+        return Ok(true);
+    }
+    undo.undo()?;
+    Ok(false)
+}
+
+fn constants_in(tokens: TokenStream, names: &BTreeSet<String>, edits: &mut Edits) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => constants_in(group.stream(), names, edits),
+            TokenTree::Ident(ident) if names.contains(&ident.to_string()) => {
+                let before = index.checked_sub(1).and_then(|i| trees.get(i));
+                let place = ident.span().byte_range();
+                if matches!(before, Some(TokenTree::Ident(word)) if word == "const")
+                    && is_punct(trees.get(index + 1), ':')
+                {
+                    // `const N: T = e;` to `fn N() -> T { e }`, and `const N: T;` to `fn N() -> T;`.
+                    let at = |i: usize| trees[i].span().byte_range();
+                    edits.push((
+                        at(index - 1),
+                        "#[allow(non_snake_case)] #[inline(always)] fn".to_owned(),
+                    ));
+                    edits.push((at(index + 1), "() ->".to_owned()));
+                    let mut opened = false;
+                    for later in index + 2..trees.len() {
+                        if !opened && is_punct(trees.get(later), '=') {
+                            edits.push((at(later), "{".to_owned()));
+                            opened = true;
+                        } else if is_punct(trees.get(later), ';') {
+                            if opened {
+                                edits.push((at(later), "}".to_owned()));
+                            }
+                            break;
+                        }
+                    }
+                } else if is_punct(before, ':')
+                    && index >= 2
+                    && is_punct(trees.get(index - 2), ':')
+                    && !matches!(trees.get(index + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                {
+                    edits.push((place.end..place.end, "()".to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+}

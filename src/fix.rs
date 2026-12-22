@@ -24,6 +24,7 @@ use crate::manifest::Manifest;
 use crate::pin::{go_portable, pin, replace, Pinned};
 use crate::rules::{block_uses, is_text_or_slice, self_associated_result, uses_of, FINAL_METHODS};
 use crate::scan::{relative, scan_crate_with, source_files, Scan};
+use crate::steps;
 use crate::tree;
 
 /// A file larger than this is not written out as an array.
@@ -87,6 +88,8 @@ pub struct Report {
     pub dropped: Vec<(String, Edit)>,
     pub moved_root: Option<String>,
     pub script: Pinned,
+    /// What was done to the crate as a whole.
+    pub steps: Vec<String>,
     /// How many conditions now choose portable code instead of x86's own.
     pub portable: usize,
     /// Dependencies that were only there for their macros.
@@ -116,6 +119,9 @@ impl Report {
             Pinned::Kept(why) => {
                 let _ = writeln!(out, "  kept    M001 build script: {why}");
             }
+        }
+        for step in &self.steps {
+            let _ = writeln!(out, "  fixed   {step}");
         }
         if self.portable > 0 {
             let _ = writeln!(
@@ -227,6 +233,7 @@ pub fn fix(options: &Options) -> Result<Report> {
 
     let mut kept: Vec<(String, Edit)> = Vec::new();
     let mut dropped: Vec<(String, Edit)> = Vec::new();
+    let steps = steps::all(&cargo)?;
     for _ in 0..ROUNDS {
         let manifest = Manifest::load(out)?;
         let scan = scan(&manifest)?;
@@ -240,13 +247,16 @@ pub fn fix(options: &Options) -> Result<Report> {
         kept.extend(new);
         dropped.extend(bad);
         if expanded {
-            drop_unused_imports(&cargo)?;
+            // A derive's import has no use once the derive is written out.
+            steps::follow_lint(&cargo, "unused_imports")?;
         }
         if !progress {
             break;
         }
     }
 
+    let mut steps = steps;
+    steps.extend(steps::constants(&cargo, &scan)?);
     let portable = choose_portable(&cargo, &scan)?;
     if options.bold {
         let manifest = Manifest::load(out)?;
@@ -291,6 +301,7 @@ pub fn fix(options: &Options) -> Result<Report> {
         dropped,
         moved_root,
         script,
+        steps,
         portable,
         removed_macros,
         tests,
@@ -298,7 +309,7 @@ pub fn fix(options: &Options) -> Result<Report> {
 }
 
 /// Tries the crate's portable code, if x86's own instructions block it.
-fn choose_portable(cargo: &Cargo, scan: &dyn Fn(&Manifest) -> Result<Scan>) -> Result<usize> {
+fn choose_portable(cargo: &Cargo, scan: &steps::Scanner) -> Result<usize> {
     let blocked = || -> Result<usize> {
         let scan = scan(&Manifest::load(&cargo.dir)?)?;
         Ok(scan
@@ -332,12 +343,14 @@ fn plan(
     let out = &cargo.dir;
     // The scan knows which code Rattle erases, so it has the last word.
     let wanted = |rule: &str, file: &str, line: usize| {
-        scan.findings.iter().any(|finding| {
-            finding.severity == Severity::Blocker
-                && finding.rule == rule
-                && finding.file == file
-                && finding.line == line
-        })
+        // How a `HashMap` is made is only a review, but the edit means the same.
+        rule == "S035"
+            || scan.findings.iter().any(|finding| {
+                finding.severity == Severity::Blocker
+                    && finding.rule == rule
+                    && finding.file == file
+                    && finding.line == line
+            })
     };
     let files = source_files(out);
     let mut planned = Vec::new();
@@ -383,7 +396,7 @@ fn plan(
 
 /// Applies the edits that Cargo accepts. Returns those, and the others.
 #[allow(clippy::type_complexity)]
-fn try_edits(
+pub(crate) fn try_edits(
     cargo: &Cargo,
     mut planned: Vec<Planned>,
 ) -> Result<(Vec<(String, Edit)>, Vec<(String, Edit)>)> {
@@ -427,25 +440,6 @@ fn try_edits(
         }
     }
     Ok((kept, dropped))
-}
-
-/// A derive's import has no use once the derive is written out.
-fn drop_unused_imports(cargo: &Cargo) -> Result<()> {
-    let mut by_file: BTreeMap<PathBuf, Vec<(Range<usize>, String)>> = BTreeMap::new();
-    for (path, range, text) in cargo.unused_imports()? {
-        if path.starts_with(cargo.dir.join("src")) {
-            by_file.entry(path).or_default().push((range, text));
-        }
-    }
-    let mut undo = Undo::default();
-    for (path, edits) in by_file {
-        let source = fs::read_to_string(&path)?;
-        undo.write(&path, replace(&source, edits))?;
-    }
-    if cargo.check().is_err() {
-        undo.undo()?;
-    }
-    Ok(())
 }
 
 /// Removes dependencies on procedural-macro crates that nothing needs any more,
@@ -631,6 +625,7 @@ pub fn edits(source: &str, folder: &Path) -> Vec<Edit> {
         folder,
         edits: Vec::new(),
         local_uses: Vec::new(),
+        random_state: source.contains("RandomState"),
         orders: Vec::new(),
     };
     for item in &file.items {
@@ -655,6 +650,8 @@ struct Fixer<'a> {
     edits: Vec<Edit>,
     /// For each enclosing block, the names that its `use`s bring in, with their full paths.
     local_uses: Vec<BTreeMap<String, String>>,
+    /// Whether the file names `RandomState`.
+    random_state: bool,
     /// The file's impls of `Ord`.
     orders: Vec<syn::ItemImpl>,
 }
@@ -1160,6 +1157,98 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
         visit::visit_item_impl(self, block);
     }
 
+    fn visit_item_foreign_mod(&mut self, block: &'ast syn::ItemForeignMod) {
+        if block.unsafety.is_none() {
+            let start = block.abi.extern_token.span().byte_range().start;
+            self.push(
+                "S023",
+                block.span().start().line,
+                start..start,
+                "unsafe ".to_owned(),
+                "wrote `unsafe extern`",
+            );
+        }
+        visit::visit_item_foreign_mod(self, block);
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        let mut names = BTreeMap::new();
+        crate::rules::collect_use("", &item.tree, &mut names);
+        if names.len() == 1 && names.contains_key("ONCE_INIT") {
+            if let Some(at) = self.text(item).rfind("ONCE_INIT") {
+                let start = item.span().byte_range().start + at;
+                let line = self.source[..start].matches('\n').count() + 1;
+                self.push(
+                    "S024",
+                    line,
+                    start..start + "ONCE_INIT".len(),
+                    "Once as R2rOnce".to_owned(),
+                    "imported `Once` for `ONCE_INIT`",
+                );
+            }
+        }
+    }
+
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if path
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "ONCE_INIT")
+        {
+            self.push(
+                "S024",
+                path.span().start().line,
+                path.span().byte_range(),
+                if path.path.segments.len() == 1 {
+                    "R2rOnce::new()".to_owned()
+                } else {
+                    self.text(path).replace("ONCE_INIT", "Once::new()")
+                },
+                "wrote `Once::new()` for `ONCE_INIT`",
+            );
+        }
+        visit::visit_expr_path(self, path);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let (true, syn::Expr::Path(path)) = (self.random_state, &*call.func) {
+            let segments = &path.path.segments;
+            let n = segments.len();
+            if n >= 2
+                && ["HashMap", "HashSet"]
+                    .iter()
+                    .any(|t| segments[n - 2].ident == *t)
+            {
+                let head = self.source
+                    [path.span().byte_range().start..segments[n - 1].span().byte_range().start]
+                    .to_owned();
+                let line = call.span().start().line;
+                let new = match (
+                    segments[n - 1].ident.to_string().as_str(),
+                    call.args.first(),
+                ) {
+                    ("new", None) => Some(format!("{head}default()")),
+                    ("with_capacity", Some(size)) => Some(format!(
+                        "{head}with_capacity_and_hasher({}, Default::default())",
+                        self.text(size)
+                    )),
+                    _ => None,
+                };
+                if let Some(new) = new {
+                    self.push(
+                        "S035",
+                        line,
+                        call.span().byte_range(),
+                        new,
+                        "made a map with the hasher that its type names",
+                    );
+                }
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+
     fn visit_abi(&mut self, abi: &'ast syn::Abi) {
         if let Some(name) = &abi.name {
             if name.value() == "system" {
@@ -1230,6 +1319,36 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
                                 invocation.span().byte_range(),
                                 text,
                                 format!("wrote the {} bytes of the file as an array", bytes.len()),
+                            );
+                        }
+                    }
+                }
+            }
+            Some("include") => {
+                if let Ok(path) = invocation.parse_body::<syn::LitStr>() {
+                    if let Ok(text) = fs::read_to_string(self.folder.join(path.value())) {
+                        // Attributes and comments of the file as a whole can't go inside another.
+                        let text: String = text
+                            .lines()
+                            .filter(|l| {
+                                !l.trim_start().starts_with("//!")
+                                    && !l.trim_start().starts_with("#![")
+                            })
+                            .map(|l| format!("{l}\n"))
+                            .collect();
+                        let mut range = invocation.span().byte_range();
+                        let is_items =
+                            syn::parse_file(&text).is_ok_and(|file| !file.items.is_empty());
+                        if is_items && self.source[range.end..].starts_with(';') {
+                            range.end += 1;
+                        }
+                        if !text.contains("include!(") {
+                            self.push(
+                                "S020",
+                                line,
+                                range,
+                                text,
+                                format!("wrote out `{}`", path.value()),
                             );
                         }
                     }

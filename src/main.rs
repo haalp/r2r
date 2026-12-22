@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use r2r::manifest::Manifest;
 use r2r::port::{self, Options, Root};
-use r2r::{fix, report, scan, tree};
+use r2r::{cut, fix, report, scan, tree};
 
 #[derive(Parser)]
 #[command(
@@ -88,6 +88,17 @@ enum Command {
         /// `PartialEq<str>`, and unions, which become structs of options.
         #[arg(long)]
         bold: bool,
+    },
+    /// Take out of a tree what Rattle refused when it built it.
+    ///
+    /// Reads the output of `bazel build` on a folder that `tree` wrote, and removes
+    /// the function, impl or macro call around each error, wherever Cargo can do without it.
+    Cut {
+        /// The folder that `tree` wrote.
+        tree: PathBuf,
+        /// What `bazel build -k` printed.
+        #[arg(long)]
+        log: PathBuf,
     },
     /// Lay a Cargo crate out as a Rattle crate with its Bazel files.
     Port {
@@ -194,6 +205,11 @@ fn run() -> Result<ExitCode> {
             } else {
                 ExitCode::from(2)
             })
+        }
+        Command::Cut { tree, log } => {
+            let report = cut::cut(&tree, &log)?;
+            print!("{}", report.human());
+            Ok(ExitCode::SUCCESS)
         }
         Command::Port {
             path,
