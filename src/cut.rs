@@ -19,11 +19,16 @@ use crate::cargo::{Cargo, Undo};
 use crate::finding::Severity;
 use crate::manifest::Manifest;
 use crate::pin::replace;
-use crate::scan::scan_crate_with;
+use crate::rules::is_for_tests;
+use crate::scan::{scan_crate_with, source_files};
 
 /// How many things one removal may take with it. A crate that loses more than
 /// this isn't a port of itself any more.
 const MOST: usize = 24;
+
+/// A crate gives everything back if more than one in this many of its functions
+/// would go. What is left would only have its name.
+const SHARE: usize = 20;
 
 /// Rounds of following Cargo's errors from one removal to the next.
 const DEPTH: usize = 8;
@@ -129,7 +134,8 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
         let Some((folder, _)) = file.split_once('/').filter(|_| path.is_file()) else {
             continue;
         };
-        if folder == "external" {
+        // Its library compiled, and only a proof or a test is missing.
+        if folder == "external" || is_compiled(&tree, folder) {
             continue;
         }
         let repair = if message.contains("a generic bound suggests but doesn't force") {
@@ -165,9 +171,23 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
         }
     }
 
-    for (_, places) in by_crate {
-        if let Some((gone, _)) = cascade(&cargo, &tree, places.clone())? {
-            report.removed.extend(gone);
+    for (folder, mut places) in by_crate {
+        // Rattle builds a library without its tests, so those are left alone.
+        places.retain(|(path, line, column)| {
+            fs::read_to_string(path).is_ok_and(|source| !in_tests(&source, (*line, *column)))
+        });
+        let dir = tree.join(&folder);
+        let before = functions(&dir);
+        let hollow = || (before - functions(&dir).min(before)) * SHARE > before;
+        if let Some((gone, undo)) = cascade(&cargo, &tree, places.clone())? {
+            if hollow() {
+                undo.undo()?;
+                report
+                    .kept
+                    .push((folder, "the crate, which would lose too much".to_owned()));
+            } else {
+                report.removed.extend(gone);
+            }
             continue;
         }
         // Rattle refuses a crate for one thing as well as for ten. So once one has
@@ -207,9 +227,77 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
                 }
             }
         }
+        if hollow() {
+            give_back(&mut done, &mut removed)?;
+            report
+                .kept
+                .push((folder, "the crate, which would lose too much".to_owned()));
+        }
         report.removed.extend(removed);
     }
     Ok(report)
+}
+
+fn is_compiled(tree: &Path, folder: &str) -> bool {
+    let built = tree.join("bazel-bin").join(folder);
+    fs::read_dir(built).is_ok_and(|files| {
+        files
+            .flatten()
+            .any(|file| file.path().extension().is_some_and(|e| e == "rto"))
+    })
+}
+
+/// How many functions the crate has outside of its tests.
+fn functions(folder: &Path) -> usize {
+    struct Count(usize);
+    impl<'ast> Visit<'ast> for Count {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if !is_for_tests(&item.attrs) {
+                visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_signature(&mut self, _: &'ast syn::Signature) {
+            self.0 += 1;
+        }
+    }
+    let mut count = Count(0);
+    for path in source_files(folder) {
+        if let Some(file) = fs::read_to_string(path)
+            .ok()
+            .and_then(|source| syn::parse_file(&source).ok())
+        {
+            count.visit_file(&file);
+        }
+    }
+    count.0
+}
+
+fn in_tests(source: &str, place: Place) -> bool {
+    struct Tests(Place, bool);
+    impl<'ast> Visit<'ast> for Tests {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            let attributes = match item {
+                syn::Item::Mod(item) => &item.attrs,
+                syn::Item::Fn(item) => &item.attrs,
+                syn::Item::Macro(item) => &item.attrs,
+                syn::Item::Use(item) => &item.attrs,
+                syn::Item::ExternCrate(item) => &item.attrs,
+                _ => return,
+            };
+            let span = item.span();
+            if is_for_tests(attributes)
+                && (span.start().line..=span.end().line).contains(&self.0 .0)
+            {
+                self.1 = true;
+            }
+            visit::visit_item(self, item);
+        }
+    }
+    let mut tests = Tests(place, false);
+    if let Ok(file) = syn::parse_file(source) {
+        tests.visit_file(&file);
+    }
+    tests.1
 }
 
 /// A file, a line and a column.

@@ -520,7 +520,7 @@ pub(crate) fn eval_cfg(meta: &Meta, features: &BTreeSet<String>) -> Option<bool>
 pub(crate) const TESTS_ONLY: &str = " It is in code for tests, so the crate builds without it.";
 
 /// Whether an item is there only when tests are built.
-fn is_for_tests(attributes: &[Attribute]) -> bool {
+pub(crate) fn is_for_tests(attributes: &[Attribute]) -> bool {
     attributes.iter().any(|a| {
         a.path().is_ident("test")
             || (a.path().is_ident("cfg")

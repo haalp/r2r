@@ -732,6 +732,14 @@ fn a_cut_takes_what_needed_it_along_and_stops_at_what_the_tree_needs() {
         "log",
         "error: refused\n --> low/src/inner.rs:2:5\nerror: refused\n --> low/src/lib.rs:5:5\n",
     );
+    // Two of the crate's five functions would be too much of it, so nothing goes.
+    let report = r2r::cut::cut(&dir, &dir.join("log")).unwrap();
+    assert!(report.removed.is_empty() && report.kept.len() == 1);
+    let low = std::fs::read_to_string(dir.join("low/src/lib.rs")).unwrap();
+    assert!(low.contains("uses_one"), "{low}");
+
+    let more: String = (0..80).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+    std::fs::write(dir.join("low/src/lib.rs"), low + &more).unwrap();
     let report = r2r::cut::cut(&dir, &dir.join("log")).unwrap();
     let removed: Vec<&str> = report
         .removed

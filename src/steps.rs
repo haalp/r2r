@@ -35,6 +35,118 @@ pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
         done.push("S029 wrote `crate::` where the 2015 edition leaves it out".to_owned());
     }
     done.extend(inline_module_macros(cargo)?);
+    let direct = take_directly(cargo)?;
+    if direct > 0 {
+        done.push(format!(
+            "S036 {direct} function(s) of the crate's own take a slice, and not a type that gives one"
+        ));
+    }
+    Ok(done)
+}
+
+/// `fn f<'a, B: ?Sized + AsRef<[u8]>>(b: &'a B)` to `fn f<'a>(b: &'a [u8])`, where only
+/// the crate can call it. Rattle doesn't see that `b.as_ref()` lives for all of `'a`.
+fn take_directly(cargo: &Cargo) -> Result<usize> {
+    struct Functions<'a> {
+        source: &'a str,
+        found: Vec<Edits>,
+    }
+    impl Functions<'_> {
+        fn look(&mut self, public: bool, signature: &syn::Signature, block: &syn::Block) {
+            let mut parameters = signature.generics.params.iter();
+            let (Some(syn::GenericParam::Type(ty)), None) = (parameters.next(), parameters.next())
+            else {
+                return;
+            };
+            let gives = ty.bounds.iter().find_map(|bound| match bound {
+                syn::TypeParamBound::Trait(bound) => {
+                    let last = bound.path.segments.last()?;
+                    match &last.arguments {
+                        syn::PathArguments::AngleBracketed(given) if last.ident == "AsRef" => {
+                            given.args.first().map(|a| a.span().byte_range())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+            let (Some(gives), false, None) = (gives, public, &signature.generics.where_clause)
+            else {
+                return;
+            };
+            let mut edits: Edits = vec![(signature.generics.span().byte_range(), String::new())];
+            for input in &signature.inputs {
+                let syn::FnArg::Typed(input) = input else {
+                    continue;
+                };
+                let (syn::Type::Reference(to), syn::Pat::Ident(name)) = (&*input.ty, &*input.pat)
+                else {
+                    continue;
+                };
+                let is_it = matches!(&*to.elem, syn::Type::Path(p) if p.path.is_ident(&ty.ident));
+                if to.lifetime.is_none() || !is_it {
+                    continue;
+                }
+                edits.push((
+                    to.elem.span().byte_range(),
+                    self.source[gives.clone()].to_owned(),
+                ));
+                let mut calls = Calls(&name.ident, Vec::new());
+                syn::visit::Visit::visit_block(&mut calls, block);
+                edits.extend(calls.1);
+            }
+            if edits.len() > 1 {
+                self.found.push(edits);
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Functions<'_> {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            let public = matches!(item.vis, syn::Visibility::Public(_));
+            self.look(public, &item.sig, &item.block);
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            let public = matches!(item.vis, syn::Visibility::Public(_));
+            self.look(public, &item.sig, &item.block);
+        }
+    }
+    struct Calls<'a>(&'a syn::Ident, Edits);
+    impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            let on_it =
+                matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident(self.0));
+            if on_it && call.method == "as_ref" {
+                self.1.push((call.span().byte_range(), self.0.to_string()));
+            }
+            syn::visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    let mut done = 0;
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        let mut functions = Functions {
+            source: &source,
+            found: Vec::new(),
+        };
+        syn::visit::Visit::visit_file(&mut functions, &file);
+        let mut kept: Edits = Vec::new();
+        for edits in functions.found {
+            let mut all = kept.clone();
+            all.extend(edits);
+            let mut undo = Undo::default();
+            undo.write(&path, replace(&source, all.clone()))?;
+            if cargo.check().is_ok() {
+                kept = all;
+                done += 1;
+            } else {
+                undo.undo()?;
+            }
+        }
+    }
     Ok(done)
 }
 
