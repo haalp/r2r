@@ -1,12 +1,14 @@
 //! Fixes and lays out a crate with everything that it depends on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+
+use toml_edit::DocumentMut;
 
 use crate::cargo::Cargo;
 use crate::finding::{Finding, Severity};
@@ -363,12 +365,31 @@ pub fn tree(options: &Options) -> Result<Report> {
             "r2r_{index} = {{ package = {name:?}, path = {folder:?} }}"
         );
     }
+    // The root's own `[workspace]` would hide this one, and its patches with it.
+    root.edit_manifest(|document| {
+        if let Some(own) = document.remove("workspace") {
+            let shared = ["package", "dependencies", "lints"];
+            let mut kept = toml_edit::Table::new();
+            kept.set_implicit(true);
+            for key in shared {
+                if let Some(item) = own.get(key) {
+                    kept.insert(key, item.clone());
+                }
+            }
+            if !kept.is_empty() {
+                let mut around = DocumentMut::new();
+                around.insert("workspace", toml_edit::Item::Table(kept));
+                workspace.push('\n');
+                workspace.push_str(&around.to_string().replace("[workspace]\n", ""));
+            }
+        }
+    })?;
     fs::write(out.join("Cargo.toml"), workspace)?;
     let lock = out.join(&root_name).join("Cargo.lock");
     if lock.is_file() {
         fs::rename(&lock, out.join("Cargo.lock"))?;
     }
-    let together = root.check();
+    let together = root.check().and_then(|()| uses_copies(&root, &patches));
     let mut tests = std::mem::replace(&mut fixed.tests, Tests::NotRun);
     if together.is_ok() {
         if let Tests::Same(before) | Tests::Fewer { after: before, .. } = tests {
@@ -389,6 +410,44 @@ pub fn tree(options: &Options) -> Result<Report> {
         together,
         tests,
     })
+}
+
+/// A build says nothing about the copies unless Cargo took them, so make sure it did.
+fn uses_copies(root: &Cargo, patches: &[(String, String)]) -> std::result::Result<(), String> {
+    let metadata = root.metadata().map_err(|error| format!("{error:#}"))?;
+    let nodes: BTreeSet<&str> = metadata["resolve"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node["id"].as_str())
+        .collect();
+    let original: Vec<String> = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|package| !package["source"].is_null())
+        .filter(|package| package["id"].as_str().is_some_and(|id| nodes.contains(id)))
+        .filter(|package| {
+            patches
+                .iter()
+                .any(|(name, _)| package["name"] == name.as_str())
+        })
+        .map(|package| {
+            format!(
+                "{} {}",
+                package["name"].as_str().unwrap_or_default(),
+                package["version"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    if original.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Cargo built the original and not the copy of: {}",
+            original.join(", ")
+        ))
+    }
 }
 
 fn write_build(

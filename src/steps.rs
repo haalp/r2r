@@ -22,11 +22,43 @@ type Edits = Vec<(Range<usize>, String)>;
 /// The steps to take before any other edit.
 pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
     let mut done = Vec::new();
-    if follow_lint(cargo, "bare_trait_objects")? {
+    // A crate-wide attribute that only names the crate, which Cargo does as well.
+    if unname(cargo)? {
+        done.push("S026 dropped `#![crate_name]` and `#![crate_type]`".to_owned());
+    }
+    let edition = Manifest::load(&cargo.dir)?.edition;
+    let old = edition.is_none_or(|e| e == "2015" || e == "2018");
+    if old && follow_lint(cargo, "bare_trait_objects")? {
         done.push("S025 wrote `dyn` where an old edition leaves it out".to_owned());
     }
     done.extend(inline_module_macros(cargo)?);
     Ok(done)
+}
+
+fn unname(cargo: &Cargo) -> Result<bool> {
+    let mut undo = Undo::default();
+    let mut changed = false;
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        let edits: Edits = file
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("crate_name") || a.path().is_ident("crate_type"))
+            .map(|a| (a.span().byte_range(), String::new()))
+            .collect();
+        if !edits.is_empty() {
+            undo.write(&path, replace(&source, edits))?;
+            changed = true;
+        }
+    }
+    if changed && cargo.check().is_err() {
+        undo.undo()?;
+        return Ok(false);
+    }
+    Ok(changed)
 }
 
 /// Does what rustc suggests for a lint. Returns whether anything changed.
@@ -133,7 +165,7 @@ fn has_module(tokens: TokenStream) -> bool {
 
 /// Makes a function of each associated constant that is computed from a generic
 /// parameter: its declarations, its definitions, and every use as `..::NAME`.
-pub(crate) fn constants(cargo: &Cargo, scan: &Scanner) -> Result<Vec<String>> {
+pub(crate) fn constants(cargo: &Cargo, scan: &Scanner, bold: bool) -> Result<Vec<String>> {
     let blocked = || -> Result<BTreeSet<String>> {
         Ok(scan(&Manifest::load(&cargo.dir)?)?
             .findings
@@ -154,18 +186,70 @@ pub(crate) fn constants(cargo: &Cargo, scan: &Scanner) -> Result<Vec<String>> {
         }
         names = left;
     }
+    // Making a function of a trait's constant breaks everyone who reads it. An
+    // impl for a generic type that has nothing else is the smaller loss.
+    if bold && !names.is_empty() {
+        let gone = drop_constant_impls(cargo, &names)?;
+        if !gone.is_empty() {
+            done.extend(gone);
+            names = blocked()?;
+        }
+    }
     if names.is_empty() {
         return Ok(done);
     }
     // One constant is often computed from another, so all of them go first.
-    if convert(cargo, &names)? {
+    if convert(cargo, &names, false)? {
         done.push(says(&names));
         return Ok(done);
     }
     for name in names {
         let one = BTreeSet::from([name]);
-        if convert(cargo, &one)? {
+        // In a trait it can't be a `const fn`, and for a static it has to be one.
+        if convert(cargo, &one, false)? || convert(cargo, &one, true)? {
             done.push(says(&one));
+        }
+    }
+    Ok(done)
+}
+
+/// Deletes `impl<T> Trait for Type<T> { const N: .. = ..; }`, one at a time.
+fn drop_constant_impls(cargo: &Cargo, names: &BTreeSet<String>) -> Result<Vec<String>> {
+    let mut done = Vec::new();
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        let mut gone: Edits = Vec::new();
+        for item in &file.items {
+            let syn::Item::Impl(block) = item else {
+                continue;
+            };
+            let Some((_, of, _)) = &block.trait_ else {
+                continue;
+            };
+            let only_constants = !block.items.is_empty()
+                && block.items.iter().all(
+                    |i| matches!(i, syn::ImplItem::Const(c) if names.contains(&c.ident.to_string())),
+                );
+            if !only_constants || block.generics.type_params().next().is_none() {
+                continue;
+            }
+            let mut edits = gone.clone();
+            edits.push((block.span().byte_range(), String::new()));
+            let mut undo = Undo::default();
+            undo.write(&path, replace(&source, edits.clone()))?;
+            if cargo.check().is_ok() {
+                gone = edits;
+                done.push(format!(
+                    "S021 REMOVED `impl {} for {}`, which only has computed constants",
+                    &source[of.span().byte_range()],
+                    &source[block.self_ty.span().byte_range()]
+                ));
+            } else {
+                undo.undo()?;
+            }
         }
     }
     Ok(done)
@@ -312,7 +396,7 @@ fn says(names: &BTreeSet<String>) -> String {
     )
 }
 
-fn convert(cargo: &Cargo, names: &BTreeSet<String>) -> Result<bool> {
+fn convert(cargo: &Cargo, names: &BTreeSet<String>, constant: bool) -> Result<bool> {
     let mut undo = Undo::default();
     for path in source_files(&cargo.dir) {
         let source = fs::read_to_string(&path)?;
@@ -320,7 +404,7 @@ fn convert(cargo: &Cargo, names: &BTreeSet<String>) -> Result<bool> {
             continue;
         };
         let mut edits = Vec::new();
-        constants_in(tokens, names, &mut edits);
+        constants_in(tokens, names, constant, &mut edits);
         if !edits.is_empty() {
             undo.write(&path, replace(&source, edits))?;
         }
@@ -332,11 +416,11 @@ fn convert(cargo: &Cargo, names: &BTreeSet<String>) -> Result<bool> {
     Ok(false)
 }
 
-fn constants_in(tokens: TokenStream, names: &BTreeSet<String>, edits: &mut Edits) {
+fn constants_in(tokens: TokenStream, names: &BTreeSet<String>, constant: bool, edits: &mut Edits) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (index, tree) in trees.iter().enumerate() {
         match tree {
-            TokenTree::Group(group) => constants_in(group.stream(), names, edits),
+            TokenTree::Group(group) => constants_in(group.stream(), names, constant, edits),
             TokenTree::Ident(ident) if names.contains(&ident.to_string()) => {
                 let before = index.checked_sub(1).and_then(|i| trees.get(i));
                 let place = ident.span().byte_range();
@@ -345,9 +429,23 @@ fn constants_in(tokens: TokenStream, names: &BTreeSet<String>, edits: &mut Edits
                 {
                     // `const N: T = e;` to `fn N() -> T { e }`, and `const N: T;` to `fn N() -> T;`.
                     let at = |i: usize| trees[i].span().byte_range();
+                    let word = if constant { "const fn" } else { "fn" };
+                    edits.push((at(index - 1), word.to_owned()));
+                    // The attributes go before `pub` or `pub(..)`, if there is one.
+                    let is_pub = |i: usize| matches!(&trees[i], TokenTree::Ident(w) if w == "pub");
+                    let first = match index {
+                        3.. if is_pub(index - 3)
+                            && matches!(&trees[index - 2], TokenTree::Group(_)) =>
+                        {
+                            index - 3
+                        }
+                        2.. if is_pub(index - 2) => index - 2,
+                        _ => index - 1,
+                    };
+                    let start = at(first).start;
                     edits.push((
-                        at(index - 1),
-                        "#[allow(non_snake_case)] #[inline(always)] fn".to_owned(),
+                        start..start,
+                        "#[allow(non_snake_case)] #[inline(always)] ".to_owned(),
                     ));
                     edits.push((at(index + 1), "() ->".to_owned()));
                     let mut opened = false;

@@ -691,8 +691,80 @@ fn a_place_is_read_from_each_refusal_and_not_from_open_goals() {
     assert_eq!(
         r2r::cut::places(log),
         [
-            ("b/src/lib.rs".to_owned(), 30),
-            ("b/src/m.rs".to_owned(), 7)
+            ("b/src/lib.rs".to_owned(), 30, 4),
+            ("b/src/m.rs".to_owned(), 7, 1)
         ]
     );
+}
+
+#[test]
+fn a_cut_takes_what_needed_it_along_and_stops_at_what_the_tree_needs() {
+    let dir = std::env::temp_dir().join(format!("r2r-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"top\"]\nresolver = \"2\"\nexclude = [\"low\"]\n",
+    );
+    write("top/Cargo.toml", "[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nlow = { path = \"../low\" }\n");
+    write(
+        "top/src/lib.rs",
+        "pub fn all() -> u8 { low::needed() + if low::STILL { 1 } else { 0 } }\n",
+    );
+    write(
+        "low/Cargo.toml",
+        "[package]\nname = \"low\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "low/src/lib.rs",
+        "mod inner;\npub use inner::{one, two};\npub static STILL: bool = true;\npub fn needed() -> u8 {\n    3\n}\npub fn uses_one() -> u8 {\n    one()\n}\n",
+    );
+    write(
+        "low/src/inner.rs",
+        "pub fn one() -> u8 {\n    1\n}\npub fn two() -> u8 {\n    2\n}\n",
+    );
+    write(
+        "log",
+        "error: refused\n --> low/src/inner.rs:2:5\nerror: refused\n --> low/src/lib.rs:5:5\n",
+    );
+    let report = r2r::cut::cut(&dir, &dir.join("log")).unwrap();
+    let removed: Vec<&str> = report
+        .removed
+        .iter()
+        .map(|(_, what)| what.as_str())
+        .collect();
+    assert_eq!(removed[0], "fn one");
+    assert!(
+        removed.contains(&"use one") && removed.contains(&"fn uses_one"),
+        "{removed:?}"
+    );
+    // `needed` could only go together with `top`'s only function, which is allowed too.
+    let low = std::fs::read_to_string(dir.join("low/src/lib.rs")).unwrap();
+    assert!(low.contains("two") && !low.contains("one"), "{low}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_module_declared_under_a_condition_and_its_opposite_is_read() {
+    let dir = std::env::temp_dir().join(format!("r2r-twice-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nopen = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "#[cfg(feature = \"open\")]\npub mod a;\n#[cfg(not(feature = \"open\"))]\nmod a;\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub union U { a: u8, b: u16 }\n").unwrap();
+    let manifest = r2r::manifest::Manifest::load(&dir).unwrap();
+    let scan = r2r::scan::scan_crate(&manifest).unwrap();
+    assert!(scan.findings.iter().any(|f| f.rule == "S002"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

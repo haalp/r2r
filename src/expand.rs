@@ -93,6 +93,7 @@ pub fn expand(
                 Edit {
                     rule: "S007",
                     line: target.line,
+                    column: 0,
                     range: target.range,
                     text: format!("{}\n{generated}", target.rest),
                     otherwise: None,

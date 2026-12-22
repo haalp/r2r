@@ -87,6 +87,13 @@ pub fn scan_crate_with(manifest: &Manifest, requested: &[String], default: bool)
             for_tests.push(format!("{folder}{module}/"));
         }
         for (module, is_erased) in &scan.cfg_modules {
+            // The same file can be declared twice, under a condition and its opposite.
+            let counts = |of: &(String, bool)| of.0 == *module && !of.1;
+            if scan.open_modules.contains(module)
+                || (*is_erased && scan.cfg_modules.iter().any(counts))
+            {
+                continue;
+            }
             let list = if *is_erased {
                 &mut erased
             } else {

@@ -216,6 +216,8 @@ pub struct FileScan {
     /// Modules declared as `#[cfg(..)] mod name;`, with whether the `cfg` is
     /// known to be false. Their files are erased or conditional with them.
     pub cfg_modules: Vec<(String, bool)>,
+    /// Modules declared under no condition, or under one that is known to hold.
+    pub open_modules: Vec<String>,
     /// Those of them that are for tests alone.
     pub test_modules: Vec<String>,
     pub needs_const_eval: bool,
@@ -672,7 +674,12 @@ impl Visitor<'_> {
 
     /// A constant that is computed from a type parameter, or in a trait from `Self`.
     /// Only passing on a bound's constant as it is works.
-    fn check_generic_const(&mut self, name: &proc_macro2::Ident, value: &Expr) {
+    fn check_generic_const(
+        &mut self,
+        name: &proc_macro2::Ident,
+        ty: Option<&syn::Type>,
+        value: &Expr,
+    ) {
         struct Mentions<'a>(&'a [String], bool);
         impl<'ast> Visit<'ast> for Mentions<'_> {
             fn visit_path(&mut self, path: &'ast syn::Path) {
@@ -693,6 +700,10 @@ impl Visitor<'_> {
         }
         let mut mentions = Mentions(&self.type_parameters, false);
         mentions.visit_expr(value);
+        // A value of the impl's own generic type counts as well, once it is computed.
+        if let Some(ty) = ty.filter(|_| self.generic_impl && has_call(value)) {
+            mentions.visit_type(ty);
+        }
         if mentions.1 {
             self.push(
                 "S021",
@@ -1111,6 +1122,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             if module.content.is_none() && is_for_tests(attributes) {
                 self.scan.test_modules.push(module.ident.to_string());
             }
+            if gate == Gate::Open && module.content.is_none() {
+                self.scan.open_modules.push(module.ident.to_string());
+            }
             if gate != Gate::Open && module.content.is_none() {
                 self.scan
                     .cfg_modules
@@ -1202,7 +1216,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
         self.scan.needs_const_eval |= has_call(&item.expr);
         if self.generic_impl {
-            self.check_generic_const(&item.ident, &item.expr);
+            self.check_generic_const(&item.ident, Some(&item.ty), &item.expr);
         }
         visit::visit_impl_item_const(self, item);
     }
@@ -1271,7 +1285,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
         if let Some((_, value)) = &item.default {
             self.scan.needs_const_eval |= has_call(value);
-            self.check_generic_const(&item.ident, value);
+            self.check_generic_const(&item.ident, None, value);
         }
         visit::visit_trait_item_const(self, item);
     }

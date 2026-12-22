@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use toml_edit::{DocumentMut, TableLike};
@@ -48,6 +49,8 @@ pub struct Edit {
     pub rule: &'static str,
     /// The line of the finding that this fixes.
     pub line: usize,
+    /// Its column, where that is known, or zero.
+    pub column: usize,
     pub range: Range<usize>,
     pub text: String,
     /// What to try if `text` doesn't compile, as in a crate without `std`.
@@ -256,7 +259,7 @@ pub fn fix(options: &Options) -> Result<Report> {
     }
 
     let mut steps = steps;
-    steps.extend(steps::constants(&cargo, &scan)?);
+    steps.extend(steps::constants(&cargo, &scan, options.bold)?);
     let portable = choose_portable(&cargo, &scan)?;
     if options.bold {
         let manifest = Manifest::load(out)?;
@@ -644,6 +647,19 @@ pub fn edits(source: &str, folder: &Path) -> Vec<Edit> {
     fixer.edits
 }
 
+/// `self` as a value in a body, which becomes `(*self)`.
+fn selves(tokens: proc_macro2::TokenStream, edits: &mut Vec<(Range<usize>, String)>) {
+    for tree in tokens {
+        match tree {
+            proc_macro2::TokenTree::Group(group) => selves(group.stream(), edits),
+            proc_macro2::TokenTree::Ident(word) if word == "self" => {
+                edits.push((word.span().byte_range(), "(*self)".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Fixer<'a> {
     source: &'a str,
     folder: &'a Path,
@@ -672,6 +688,7 @@ impl Fixer<'_> {
         self.edits.push(Edit {
             rule,
             line,
+            column: 0,
             range,
             text,
             otherwise: None,
@@ -1100,6 +1117,34 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
     }
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
+        if let (Some(_), syn::Type::TraitObject(object)) = (&block.trait_, &*block.self_ty) {
+            // `&dyn A` instead: the methods then get a reference to that reference.
+            let start = block.self_ty.span().byte_range().start;
+            let whole = block.span().byte_range();
+            let mut inside = vec![(
+                block.self_ty.span().byte_range(),
+                format!("&({})", self.text(object)),
+            )];
+            for item in &block.items {
+                if let syn::ImplItem::Fn(function) = item {
+                    selves(function.block.to_token_stream(), &mut inside);
+                }
+            }
+            let edits = inside
+                .into_iter()
+                .map(|(range, text)| (range.start - whole.start..range.end - whole.start, text))
+                .collect();
+            let text = replace(&self.source[whole.clone()], edits);
+            let line = self.source[..start].matches('\n').count() + 1;
+            self.push(
+                "S016",
+                line,
+                whole,
+                text,
+                "wrote an impl for a `dyn` for a reference to it",
+            );
+            return;
+        }
         if let Some((_, path, _)) = &block.trait_ {
             let name = path
                 .segments

@@ -29,6 +29,7 @@ use crate::scan::{relative, source_files, Scan};
 pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
     let mut planned = Vec::new();
     for path in source_files(&cargo.dir) {
+        let addresses = addresses(&fs::read_to_string(&path)?);
         let name = relative(&cargo.dir, &path);
         let lines = |rules: &[&str]| -> Vec<usize> {
             scan.findings
@@ -42,6 +43,9 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
         let (impls, unions) = (lines(&["S016", "S019"]), lines(&["S002"]));
         let packed = lines(&["S003"]);
         let volatile = lines(&["S010"]);
+        for edit in addresses {
+            planned.push((path.clone(), relative(&cargo.dir, &path), edit));
+        }
         if impls.is_empty() && unions.is_empty() && packed.is_empty() && volatile.is_empty() {
             continue;
         }
@@ -91,6 +95,69 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
     Ok(planned)
 }
 
+/// `let f = some_fn; f as usize`. Rust promises nothing about a function's
+/// address, not even that it differs from another's, so any number will do.
+fn addresses(source: &str) -> Vec<Edit> {
+    struct Finder {
+        functions: Vec<String>,
+        held: Vec<String>,
+        edits: Vec<Edit>,
+    }
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if let (syn::Pat::Ident(name), Some(init)) = (&local.pat, &local.init) {
+                let is_function = match &*init.expr {
+                    syn::Expr::Path(path) => path
+                        .path
+                        .get_ident()
+                        .is_some_and(|i| self.functions.contains(&i.to_string())),
+                    _ => false,
+                };
+                if is_function {
+                    self.held.push(name.ident.to_string());
+                }
+            }
+            visit::visit_local(self, local);
+        }
+        fn visit_expr_cast(&mut self, cast: &'ast syn::ExprCast) {
+            let to_number = matches!(&*cast.ty, syn::Type::Path(ty) if ty.path.is_ident("usize"));
+            let held = matches!(&*cast.expr, syn::Expr::Path(path)
+                if path.path.get_ident().is_some_and(|i| self.held.contains(&i.to_string())));
+            if to_number && held {
+                self.edits.push(Edit {
+                    rule: "S027",
+                    line: cast.span().start().line,
+                    column: 0,
+                    range: cast.span().byte_range(),
+                    text: "1usize".to_owned(),
+                    otherwise: None,
+                    what: "wrote a fixed number for the ADDRESS of a function".to_owned(),
+                });
+            }
+            visit::visit_expr_cast(self, cast);
+        }
+    }
+    struct Functions(Vec<String>);
+    impl<'ast> Visit<'ast> for Functions {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            self.0.push(item.sig.ident.to_string());
+            visit::visit_item_fn(self, item);
+        }
+    }
+    let Ok(file) = syn::parse_file(source) else {
+        return Vec::new();
+    };
+    let mut functions = Functions(Vec::new());
+    functions.visit_file(&file);
+    let mut finder = Finder {
+        functions: functions.0,
+        held: Vec::new(),
+        edits: Vec::new(),
+    };
+    finder.visit_file(&file);
+    finder.edits
+}
+
 struct Impls<'a> {
     source: &'a str,
     lines: &'a [usize],
@@ -115,6 +182,7 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 self.edits.push(Edit {
                     rule: "S010",
                     line,
+                    column: 0,
                     range: call.span().byte_range(),
                     text: format!("core::hint::black_box({value})"),
                     otherwise: None,
@@ -136,6 +204,7 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 self.edits.push(Edit {
                     rule: "S003",
                     line,
+                    column: 0,
                     range: attribute.span().byte_range(),
                     text: String::new(),
                     otherwise: None,
@@ -158,6 +227,7 @@ impl<'ast> Visit<'ast> for Impls<'_> {
             self.edits.push(Edit {
                 rule: "S016",
                 line: *line,
+                column: 0,
                 range: block.span().byte_range(),
                 text: String::new(),
                 otherwise: None,
@@ -336,6 +406,7 @@ fn without_unions(source: &str, file: &syn::File, line: usize) -> Option<Edit> {
     Some(Edit {
         rule: "S002",
         line,
+        column: 0,
         range: 0..source.len(),
         text: replace(source, edits),
         otherwise: None,

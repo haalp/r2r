@@ -57,6 +57,44 @@ impl Cargo {
         }
     }
 
+    /// Where rustc's errors are, as file, line and column. One inside a macro
+    /// is where the macro is called. `None` if the crate compiles.
+    pub fn errors(&self) -> Result<Option<Vec<(PathBuf, usize, usize)>>> {
+        let output = self
+            .command("check")
+            .args(["--keep-going", "--message-format=json"])
+            .output()
+            .context("can't run cargo")?;
+        if output.status.success() {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        for message in lines_of_json(&output) {
+            let message = &message["message"];
+            if message["level"] != "error" {
+                continue;
+            }
+            for span in message["spans"].as_array().into_iter().flatten() {
+                if span["is_primary"] != true {
+                    continue;
+                }
+                let mut span = span;
+                while span["expansion"]["span"].is_object() {
+                    span = &span["expansion"]["span"];
+                }
+                let number = |key: &str| span[key].as_u64().unwrap_or(0) as usize;
+                let file = self
+                    .dir
+                    .join(span["file_name"].as_str().unwrap_or_default());
+                let place = (file, number("line_start"), number("column_start"));
+                if !found.contains(&place) {
+                    found.push(place);
+                }
+            }
+        }
+        Ok(Some(found))
+    }
+
     pub fn test(&self) -> TestRun {
         let Ok(output) = self.command("test").arg("--no-fail-fast").output() else {
             return TestRun::default();
@@ -80,14 +118,18 @@ impl Cargo {
 
     /// Cargo's JSON messages about this package alone.
     fn messages(&self) -> Result<Vec<Value>> {
-        self.messages_with(&[])
+        self.messages_with(&[], "")
     }
 
-    fn messages_with(&self, more: &[&str]) -> Result<Vec<Value>> {
+    fn messages_with(&self, more: &[&str], flags: &str) -> Result<Vec<Value>> {
         let here = fs::canonicalize(&self.dir)?;
         let marker = format!("path+file://{}#", here.display());
-        let output = self
-            .command("check")
+        let mut command = self.command("check");
+        if !flags.is_empty() {
+            // A crate can turn a lint off, so ask for it over its head.
+            command.env("RUSTFLAGS", flags);
+        }
+        let output = command
             .arg("--message-format=json")
             .args(more)
             .output()
@@ -133,8 +175,22 @@ impl Cargo {
     /// The files that rustc reads to build the crate for this target, from its
     /// dep-info. A module that a `cfg_if!` leaves out is not among them.
     pub fn compiled_files(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.files_of(self.messages()?))
+    }
+
+    /// The same for the crate and all it depends on.
+    pub fn all_compiled_files(&self) -> Result<Vec<PathBuf>> {
+        let output = self
+            .command("check")
+            .arg("--message-format=json")
+            .output()
+            .context("can't run cargo")?;
+        Ok(self.files_of(lines_of_json(&output)))
+    }
+
+    fn files_of(&self, messages: Vec<Value>) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        for message in self.messages()? {
+        for message in messages {
             if message["reason"] != "compiler-artifact"
                 || message["target"]["kind"][0] == "custom-build"
             {
@@ -158,7 +214,7 @@ impl Cargo {
                 }
             }
         }
-        Ok(files)
+        files
     }
 
     /// What rustc suggests for one of its lints: file, byte range and replacement.
@@ -168,8 +224,9 @@ impl Cargo {
     ) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
         let mut found = Vec::new();
         // Rattle parses the code for tests too, so a lint is followed there as well.
-        let mut messages = self.messages()?;
-        messages.extend(self.messages_with(&["--lib", "--tests"])?);
+        let flag = format!("--force-warn {lint}");
+        let mut messages = self.messages_with(&[], &flag)?;
+        messages.extend(self.messages_with(&["--lib", "--tests"], &flag)?);
         for message in messages {
             let message = &message["message"];
             if message["code"]["code"] != lint {
