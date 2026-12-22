@@ -37,7 +37,7 @@ pub fn human(scan: &Scan) -> String {
     if scan.ready {
         let _ = writeln!(
             out,
-            "READY: no known blocker found. Run `rust2rattle port` to lay the crate out. Only a Rattle build can confirm it."
+            "READY: no known blocker found. Run `r2r port` to lay the crate out. Only a Rattle build can confirm it."
         );
     } else {
         let _ = writeln!(

@@ -1,4 +1,4 @@
-//! rust2rattle: move a Cargo crate onto Rattle.
+//! r2r: move a Cargo crate onto Rattle.
 //!
 //! Rattle compiles `.rs` files directly as its Rust dialect, so a port is not a
 //! rewrite. It is three jobs: find what Rattle refuses, lay the crate out the
@@ -6,6 +6,7 @@
 //! contracts can be added.
 
 pub mod finding;
+pub mod fix;
 pub mod manifest;
 pub mod port;
 pub mod report;

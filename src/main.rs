@@ -4,13 +4,13 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use rust2rattle::manifest::Manifest;
-use rust2rattle::port::{self, Options, Root};
-use rust2rattle::{report, scan};
+use r2r::manifest::Manifest;
+use r2r::port::{self, Options, Root};
+use r2r::{fix, report, scan};
 
 #[derive(Parser)]
 #[command(
-    name = "rust2rattle",
+    name = "r2r",
     version,
     about = "Rattle everything which is written with Rust"
 )]
@@ -35,6 +35,27 @@ enum Command {
         /// Leave the default features off.
         #[arg(long)]
         no_default_features: bool,
+    },
+    /// Write a copy of a crate with its blockers fixed where that is safe.
+    ///
+    /// The crate itself is not touched. Each fix has to pass `cargo check`, and
+    /// the crate's own tests have to pass as before. Both run the crate's code.
+    Fix {
+        /// The crate's folder, which holds Cargo.toml.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Where to write the fixed copy.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Features to turn on, besides the defaults.
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        /// Leave the default features off.
+        #[arg(long)]
+        no_default_features: bool,
+        /// Check that the copy compiles, but don't run its tests.
+        #[arg(long)]
+        no_test: bool,
     },
     /// Lay a Cargo crate out as a Rattle crate with its Bazel files.
     Port {
@@ -93,6 +114,27 @@ fn run() -> Result<ExitCode> {
                 ExitCode::from(2)
             })
         }
+        Command::Fix {
+            path,
+            out,
+            features,
+            no_default_features,
+            no_test,
+        } => {
+            let report = fix::fix(&fix::Options {
+                path,
+                out,
+                features,
+                default_features: !no_default_features,
+                test: !no_test,
+            })?;
+            print!("{}", report.human());
+            Ok(if report.after.ready && report.tests.is_good() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
         Command::Port {
             path,
             out,
@@ -127,7 +169,7 @@ fn run() -> Result<ExitCode> {
             );
             if scan.reviews > 0 {
                 println!(
-                    "{} finding(s) to review are in {}/rust2rattle.json",
+                    "{} finding(s) to review are in {}/r2r.json",
                     scan.reviews,
                     ported.out.display()
                 );

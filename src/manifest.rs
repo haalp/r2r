@@ -39,7 +39,7 @@ impl Manifest {
 
         let Some(package) = doc.get("package").and_then(Value::as_table) else {
             bail!(
-                "{} has no [package]. Point rust2rattle at one crate, not at a workspace root.",
+                "{} has no [package]. Point r2r at one crate, not at a workspace root.",
                 path.display()
             );
         };

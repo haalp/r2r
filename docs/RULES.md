@@ -37,7 +37,9 @@ Each rule comes from Rattle's own documentation at its initial release (`anthrop
 | `S014` | Blocker | A written `final` method: `clone_from`, `ne`, `lt`, `le`, `gt`, `ge`, `max`, `min`, `clamp` | `rattle/tests/dialect/README.md`, "Limits", and build |
 | `S015` | Blocker | A raw pointer or `NonNull` to a slice, `str` or `dyn` | Build |
 | `S016` | Blocker | A trait impl for `OsStr`, `Path`, `CStr` or a `dyn`, and an associated type set to one of the first three | Build |
-| `S017` | Blocker | A `thread_local!` in a block that has a `use` of its own | Build |
+| `S017` | Blocker | A `thread_local!` with a name that a `use` in the same block brings in | Build |
+| `S018` | Blocker | `Self::..` as a result in an impl for `str` or a slice | Build (`heck`) |
+| `S019` | Blocker | An impl for `str` or a slice, of another crate's trait or with an associated type. `PartialEq` or `PartialOrd` with `str`, a slice or a `dyn` as its argument. | `rattle/compiler/resolve/src/headers/sizes.rt`, `rattle/tests/errors/missing/unsized_headers.stderr` |
 | `S030` | Info | A `cfg` that never holds on x86-64 Linux | `rattle/tests/dialect/README.md`, "Conditions" |
 | `S031` | Review | `target_feature`, which never holds | same |
 | `S032` | Review | `#![feature(..)]` | |

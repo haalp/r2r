@@ -3,7 +3,7 @@
 //! Each rule cites the part of Rattle's own documentation it comes from, as of
 //! the initial release (anthropics/rattle 3237c14). `docs/RULES.md` lists them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use syn::punctuated::Punctuated;
@@ -105,7 +105,7 @@ const UNSIZED_NAMES: &[&str] = &["str", "OsStr", "Path", "CStr"];
 
 /// Provided methods that Rattle marks `final`, by trait. An impl that writes
 /// one is refused. Each was confirmed with a build of Rattle 3237c14.
-const FINAL_METHODS: &[(&str, &[&str])] = &[
+pub(crate) const FINAL_METHODS: &[(&str, &[&str])] = &[
     ("Clone", &["clone_from"]),
     ("PartialEq", &["ne"]),
     ("PartialOrd", &["lt", "le", "gt", "ge"]),
@@ -143,6 +143,7 @@ impl Stats {
 pub struct FileScan {
     pub findings: Vec<Finding>,
     pub pending: Vec<(String, Finding)>,
+    /// Names of `macro_rules!`, and of traits as `trait Name`.
     pub declared_macros: Vec<String>,
     /// Modules declared as `#[cfg(..)] mod name;`, with whether the `cfg` is
     /// known to be false. Their files are erased or conditional with them.
@@ -183,7 +184,7 @@ pub fn scan_file_with(relative: &str, source: &str, features: &BTreeSet<String>)
         seen_words: BTreeSet::new(),
         cfg_depth: 0,
         first_unsafe: 0,
-        local_use_depth: 0,
+        local_uses: Vec::new(),
         seen_random_state: false,
     };
     visitor.visit_file(&file);
@@ -216,6 +217,100 @@ fn is_unsized(ty: &syn::Type) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+/// Whether a type is `str` or a slice, the two unsized types that Rattle lets an impl be for.
+pub(crate) fn is_text_or_slice(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Slice(_) => true,
+        syn::Type::Path(path) => path.qself.is_none() && path.path.is_ident("str"),
+        _ => false,
+    }
+}
+
+/// The result type, if it is `Self::Name`.
+pub(crate) fn self_associated_result(signature: &syn::Signature) -> Option<&syn::Type> {
+    let syn::ReturnType::Type(_, ty) = &signature.output else {
+        return None;
+    };
+    let syn::Type::Path(path) = &**ty else {
+        return None;
+    };
+    let segments = &path.path.segments;
+    (path.qself.is_none() && segments.len() == 2 && segments[0].ident == "Self").then_some(&**ty)
+}
+
+/// Every name in some tokens that is in `names` and isn't already part of a
+/// longer path or a field, with its place and its full path.
+pub(crate) fn uses_of(
+    tokens: proc_macro2::TokenStream,
+    names: &BTreeMap<String, String>,
+    out: &mut Vec<(std::ops::Range<usize>, String)>,
+) {
+    use proc_macro2::{Spacing, TokenTree};
+    let is = |tree: Option<&TokenTree>, c: char| matches!(tree, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => uses_of(group.stream(), names, out),
+            TokenTree::Ident(ident) => {
+                let before = |n: usize| index.checked_sub(n).and_then(|i| trees.get(i));
+                let in_path = is(before(1), ':')
+                    && matches!(before(2), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Joint);
+                if !in_path && !is(before(1), '.') {
+                    if let Some(full) = names.get(&ident.to_string()) {
+                        out.push((ident.span().byte_range(), full.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The names that a block's own `use`s bring in, with their full paths. A glob
+/// is kept as the name `*`.
+pub(crate) fn block_uses(block: &syn::Block) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for statement in &block.stmts {
+        if let syn::Stmt::Item(syn::Item::Use(item)) = statement {
+            collect_use("", &item.tree, &mut names);
+        }
+    }
+    names
+}
+
+fn collect_use(prefix: &str, tree: &syn::UseTree, names: &mut BTreeMap<String, String>) {
+    let join = |name: &str| {
+        if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    };
+    match tree {
+        syn::UseTree::Path(path) => collect_use(&join(&path.ident.to_string()), &path.tree, names),
+        syn::UseTree::Name(name) if name.ident == "self" => {
+            if let Some(last) = prefix.rsplit("::").next() {
+                names.insert(last.to_owned(), prefix.to_owned());
+            }
+        }
+        syn::UseTree::Name(name) => {
+            let name = name.ident.to_string();
+            names.insert(name.clone(), join(&name));
+        }
+        syn::UseTree::Rename(rename) => {
+            names.insert(rename.rename.to_string(), join(&rename.ident.to_string()));
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use(prefix, item, names);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            names.insert("*".to_owned(), prefix.to_owned());
+        }
     }
 }
 
@@ -359,8 +454,8 @@ struct Visitor<'a> {
     cfg_depth: usize,
     /// The line of the file's first unsafe block.
     first_unsafe: usize,
-    /// How many enclosing blocks hold a `use` of their own.
-    local_use_depth: usize,
+    /// For each enclosing block, the names that its own `use`s bring in.
+    local_uses: Vec<BTreeMap<String, String>>,
     seen_random_state: bool,
 }
 
@@ -399,6 +494,65 @@ impl Visitor<'_> {
         };
         let finding = Finding::new(rule, severity, self.file, span.start().line, message);
         self.scan.pending.push((name, finding));
+    }
+
+    /// `str` and slices may have an impl only of a trait of the same crate, and
+    /// with nothing but functions in it (Rattle's `check_unsized_impl`). They
+    /// also can't be the argument of most traits (`Feature::UnsizedInHeader`).
+    fn check_unsized_impl(&mut self, block: &syn::ItemImpl, path: &syn::Path) {
+        let Some(last) = path.segments.last() else {
+            return;
+        };
+        let name = last.ident.to_string();
+        let conditional = self.cfg_depth > 0;
+        if is_text_or_slice(&block.self_ty) {
+            let has_others = block
+                .items
+                .iter()
+                .any(|item| !matches!(item, syn::ImplItem::Fn(_)));
+            let message = format!("an impl of `{name}` for `str` or a slice is refused, unless `{name}` is this crate's own trait and the impl has only functions.");
+            if has_others {
+                self.push("S019", Severity::Blocker, block.self_ty.span(), message);
+            } else {
+                // Kept only if no trait of that name is declared in the crate.
+                self.pend(
+                    format!("trait {name}"),
+                    "S019",
+                    block.self_ty.span(),
+                    message,
+                    conditional,
+                );
+            }
+            for item in &block.items {
+                if let syn::ImplItem::Fn(function) = item {
+                    if let Some(ty) = self_associated_result(&function.sig) {
+                        self.push(
+                            "S018",
+                            Severity::Blocker,
+                            ty.span(),
+                            "`Self::..` as a result is refused in an impl for `str` or a slice. Write the type itself, such as `String` or `Vec<T>`.",
+                        );
+                    }
+                }
+            }
+        }
+        // The library's own `AsRef` and `Borrow` take such arguments.
+        if ["PartialEq", "PartialOrd"].contains(&name.as_str()) {
+            if let syn::PathArguments::AngleBracketed(arguments) = &last.arguments {
+                for argument in &arguments.args {
+                    if let syn::GenericArgument::Type(ty) = argument {
+                        if is_unsized(ty) {
+                            self.push(
+                                "S019",
+                                Severity::Blocker,
+                                ty.span(),
+                                format!("`str`, a slice or another type with no size can't be the argument of `{name}`. Write the impl for a reference, such as `{name}<&str>`."),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn check_derive(&mut self, path: &syn::Path, conditional: bool) {
@@ -970,8 +1124,16 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         visit::visit_abi(self, abi);
     }
 
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        self.scan
+            .declared_macros
+            .push(format!("trait {}", item.ident));
+        visit::visit_item_trait(self, item);
+    }
+
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         if let Some((_, path, _)) = &block.trait_ {
+            self.check_unsized_impl(block, path);
             match &*block.self_ty {
                 syn::Type::TraitObject(_) => self.push(
                     "S016",
@@ -1061,13 +1223,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let has_use = block
-            .stmts
-            .iter()
-            .any(|statement| matches!(statement, syn::Stmt::Item(syn::Item::Use(_))));
-        self.local_use_depth += usize::from(has_use);
+        self.local_uses.push(block_uses(block));
         visit::visit_block(self, block);
-        self.local_use_depth -= usize::from(has_use);
+        self.local_uses.pop();
     }
 
     fn visit_expr_unsafe(&mut self, block: &'ast syn::ExprUnsafe) {
@@ -1109,12 +1267,16 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             ),
             "thread_local" => {
                 self.scan.needs_const_eval = true;
-                if self.local_use_depth > 0 {
+                let names: BTreeMap<String, String> =
+                    self.local_uses.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let mut found = Vec::new();
+                uses_of(invocation.tokens.clone(), &names, &mut found);
+                if !found.is_empty() || names.contains_key("*") {
                     self.push(
                         "S017",
                         Severity::Blocker,
                         invocation.span(),
-                        "this `thread_local!` is in a block with a `use` of its own, and Rattle's expansion can't see names that such a `use` brings in. Move the `use` to the module, or write full paths.",
+                        "this `thread_local!` uses a name that a `use` in the same block brings in, and Rattle's expansion can't see such names. Move the `use` to the module, or write full paths.",
                     );
                 }
             }

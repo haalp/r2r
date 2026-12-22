@@ -4,9 +4,9 @@
 
 Of the 30 crates in the main batch, Bazel reported 9 targets as built, which are the 9 proved in full below. `itoa` and `clap_lex` were built in an earlier batch.
 
-Each crate was downloaded from crates.io, laid out as `rust2rattle port` lays it out, with its source unchanged, and built with `bazel build`. The source on the build machine was checked against the scanned source by checksum.
+Each crate was downloaded from crates.io, laid out as `r2r port` lays it out, with its source unchanged, and built with `bazel build`. The source on the build machine was checked against the scanned source by checksum.
 
-"What `scan` says" is the verdict of the scanner as it is now. Rules `S014` (in part), `S015`, `S016`, `S017`, `S034` and `S035` were written from these builds, so the 5 blocked crates below are how the rules were found, and not an independent test of them.
+"What `scan` says" is the verdict of the scanner as it is now. Rules `S014` (in part), `S015` to `S018`, `S034` and `S035` were written from these builds, so the 6 blocked crates below are how the rules were found, and not an independent test of them.
 
 ## Proved in full, tests included (9)
 
@@ -49,7 +49,7 @@ The binary in `tests/fixtures/clean` was proved too, and printed the same output
 | `byteorder` 1.5.1 | Ready, `S034`, `M004` | Goals in 7 functions, such as `write_i64_into`. Its tests also need `quickcheck` and `rand`. |
 | `pico-args` 0.5.0 | Ready | A pointer to a generic function, with no unsafe code |
 
-## Did not compile, and `scan` says so (5)
+## Did not compile, and `scan` says so (6)
 
 | Crate | Rule | What Rattle refused |
 |---|---|---|
@@ -58,11 +58,11 @@ The binary in `tests/fixtures/clean` was proved too, and printed the same output
 | `glob` 0.3.4 | `S016` | `type Target = Path` |
 | `foldhash` 0.2.0 | `S017` | A `thread_local!` after a `use` in the same block |
 | `linked-hash-map` 0.5.6 | `S014` | Written `lt`, `le`, `gt` and `ge` |
+| `heck` 0.5.0 | `S018` | `Self::Owned` as a result in an impl for `str` |
 
-## Did not compile, and `scan` misses it (3)
+## Did not compile, and `scan` misses it (2)
 
 | Crate | What Rattle refused |
 |---|---|
-| `heck` 0.5.0 | `Self::Owned` as a return type in an impl for `str` |
 | `shlex` 1.3.0 | `join` on a `Vec<Cow<[u8]>>`, which Rattle's library lacks |
 | `unicode-segmentation` 1.14.0 | `char::UNICODE_VERSION`, which Rattle's library lacks, and a lifetime error |
