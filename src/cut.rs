@@ -135,6 +135,12 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
                 continue;
             }
         }
+        if message.contains("`char` doesn't implement `TryFrom<u8>`") {
+            if let Some(what) = byte_to_char(&cargo, &path, place)? {
+                report.repaired.push((format!("{file}:{}", place.0), what));
+                continue;
+            }
+        }
         if let Some((folder, _)) = file.split_once('/') {
             folders.insert(folder.to_owned());
         }
@@ -352,6 +358,45 @@ fn name_the_trait(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<Str
     Ok(None)
 }
 
+/// `char::try_from(byte)` never fails, and Rattle's library only has `from`.
+fn byte_to_char(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<String>> {
+    struct Calls<'a>(&'a str, Place, Option<(Range<usize>, String)>);
+    impl<'ast> Visit<'ast> for Calls<'_> {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            let start = call.func.span().start();
+            let function = &self.0[call.func.span().byte_range()];
+            if (start.line, start.column + 1) == self.1 && function.ends_with("char::try_from") {
+                if let Some(byte) = call.args.first() {
+                    let byte = &self.0[byte.span().byte_range()];
+                    self.2 = Some((
+                        call.span().byte_range(),
+                        format!("Ok::<char, core::convert::Infallible>(char::from({byte}))"),
+                    ));
+                }
+            }
+            visit::visit_expr_call(self, call);
+        }
+    }
+    let source = fs::read_to_string(path)?;
+    let Ok(file) = syn::parse_file(&source) else {
+        return Ok(None);
+    };
+    let mut calls = Calls(&source, place, None);
+    calls.visit_file(&file);
+    let Some(edit) = calls.2 else {
+        return Ok(None);
+    };
+    let mut undo = Undo::default();
+    undo.write(path, replace(&source, vec![edit]))?;
+    if cargo.check().is_ok() {
+        return Ok(Some(
+            "wrote `char::try_from` of a byte as `char::from`".to_owned(),
+        ));
+    }
+    undo.undo()?;
+    Ok(None)
+}
+
 /// The things around a place that could go, from the outermost in.
 fn around(source: &str, place: Place) -> Vec<(Range<usize>, String)> {
     let Ok(file) = syn::parse_file(source) else {
@@ -452,6 +497,20 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 self.note(item, self.text(item).chars().take(60).collect());
             }
             _ => {}
+        }
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        if self.has(item) {
+            match item {
+                syn::ForeignItem::Fn(function) => {
+                    self.note(item, format!("extern fn {}", function.sig.ident));
+                }
+                syn::ForeignItem::Static(value) => {
+                    self.note(item, format!("extern static {}", value.ident));
+                }
+                _ => {}
+            }
         }
     }
 

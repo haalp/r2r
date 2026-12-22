@@ -1291,6 +1291,18 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     }
 
     fn visit_item_foreign_mod(&mut self, block: &'ast syn::ItemForeignMod) {
+        for item in &block.items {
+            if let syn::ForeignItem::Fn(function) = item {
+                if let Some(dots) = &function.sig.variadic {
+                    self.push(
+                        "S028",
+                        Severity::Blocker,
+                        dots.span(),
+                        format!("`{}` takes a variable number of arguments, which is refused. Declare it with the arguments that you pass.", function.sig.ident),
+                    );
+                }
+            }
+        }
         if block.unsafety.is_none() {
             self.push(
                 "S023",

@@ -668,6 +668,32 @@ pub fn edits(source: &str, folder: &Path) -> Vec<Edit> {
     fixer.edits
 }
 
+/// A file as `include!` takes it, with the files that it includes itself.
+fn included(path: &Path, depth: usize) -> Option<String> {
+    let text = fs::read_to_string(path).ok().filter(|_| depth < 8)?;
+    let mut out = String::new();
+    for line in text.lines() {
+        let start = line.trim_start();
+        let inner = start
+            .strip_prefix("include!(\"")
+            .and_then(|rest| rest.strip_suffix("\");"));
+        if let Some(name) = inner {
+            out.push_str(&included(&path.parent()?.join(name), depth + 1)?);
+        } else if !start.starts_with("//!") && !start.starts_with("#![") {
+            // Attributes and comments of the file as a whole can't go inside another.
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
+}
+
+/// Whether code, and not only a comment, still includes a file.
+fn still_includes(text: &str) -> bool {
+    text.lines()
+        .any(|l| !l.trim_start().starts_with("//") && l.contains("include!("))
+}
+
 /// `self` as a value in a body, which becomes `(*self)`.
 fn selves(tokens: proc_macro2::TokenStream, edits: &mut Vec<(Range<usize>, String)>) {
     for tree in tokens {
@@ -1392,23 +1418,14 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
             }
             Some("include") => {
                 if let Ok(path) = invocation.parse_body::<syn::LitStr>() {
-                    if let Ok(text) = fs::read_to_string(self.folder.join(path.value())) {
-                        // Attributes and comments of the file as a whole can't go inside another.
-                        let text: String = text
-                            .lines()
-                            .filter(|l| {
-                                !l.trim_start().starts_with("//!")
-                                    && !l.trim_start().starts_with("#![")
-                            })
-                            .map(|l| format!("{l}\n"))
-                            .collect();
+                    if let Some(text) = included(&self.folder.join(path.value()), 0) {
                         let mut range = invocation.span().byte_range();
                         let is_items =
                             syn::parse_file(&text).is_ok_and(|file| !file.items.is_empty());
                         if is_items && self.source[range.end..].starts_with(';') {
                             range.end += 1;
                         }
-                        if !text.contains("include!(") {
+                        if !still_includes(&text) {
                             self.push(
                                 "S020",
                                 line,

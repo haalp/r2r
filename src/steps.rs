@@ -31,6 +31,9 @@ pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
     if old && follow_lint(cargo, "bare_trait_objects")? {
         done.push("S025 wrote `dyn` where an old edition leaves it out".to_owned());
     }
+    if old && follow_lint(cargo, "absolute_paths_not_starting_with_crate")? {
+        done.push("S029 wrote `crate::` where the 2015 edition leaves it out".to_owned());
+    }
     done.extend(inline_module_macros(cargo)?);
     Ok(done)
 }
