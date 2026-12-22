@@ -6,6 +6,8 @@
 //! - an impl of a trait for `Path`, `OsStr`, `CStr` or a `dyn` is deleted;
 //! - so is one of `PartialEq` or `PartialOrd` for or with `str` or a slice;
 //! - `repr(packed)` is dropped, which only costs memory, unless it is `C` or has a number;
+//! - `read_volatile(&x)` becomes `black_box(x)`, a weaker barrier to the optimizer. Think
+//!   twice about it in code that has to take the same time for every secret;
 //! - a union becomes a struct with an option for each field. Reading a field
 //!   other than the one that was written then panics, so a union that is used
 //!   to reinterpret bytes is left alone.
@@ -39,7 +41,8 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
         };
         let (impls, unions) = (lines(&["S016", "S019"]), lines(&["S002"]));
         let packed = lines(&["S003"]);
-        if impls.is_empty() && unions.is_empty() && packed.is_empty() {
+        let volatile = lines(&["S010"]);
+        if impls.is_empty() && unions.is_empty() && packed.is_empty() && volatile.is_empty() {
             continue;
         }
         let source = fs::read_to_string(&path)?;
@@ -50,6 +53,7 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
             source: &source,
             lines: &impls,
             packed: &packed,
+            volatile: &volatile,
             edits: Vec::new(),
         };
         finder.visit_file(&file);
@@ -67,6 +71,7 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
                         source,
                         lines: &[],
                         packed: &[],
+                        volatile: &[],
                         edits: Vec::new(),
                     };
                     finder.visit_file(&file);
@@ -90,10 +95,36 @@ struct Impls<'a> {
     source: &'a str,
     lines: &'a [usize],
     packed: &'a [usize],
+    volatile: &'a [usize],
     edits: Vec<Edit>,
 }
 
 impl<'ast> Visit<'ast> for Impls<'_> {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let (syn::Expr::Path(path), Some(syn::Expr::Reference(value))) =
+            (&*call.func, call.args.first())
+        {
+            let line = path.span().start().line;
+            let is_read = path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "read_volatile");
+            if is_read && self.volatile.contains(&line) {
+                let value = &self.source[value.expr.span().byte_range()];
+                self.edits.push(Edit {
+                    rule: "S010",
+                    line,
+                    range: call.span().byte_range(),
+                    text: format!("core::hint::black_box({value})"),
+                    otherwise: None,
+                    what: "wrote `read_volatile` as `black_box`, a WEAKER barrier".to_owned(),
+                });
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         for attribute in &item.attrs {
             let line = attribute.span().start().line;
@@ -116,7 +147,7 @@ impl<'ast> Visit<'ast> for Impls<'_> {
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         let Some((_, path, _)) = &block.trait_ else {
-            return;
+            return visit::visit_item_impl(self, block);
         };
         // The findings are on the header, or on an associated type inside.
         let first = block.impl_token.span().start().line;
@@ -132,6 +163,8 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 otherwise: None,
                 what: format!("REMOVED `impl {header} for {target}`"),
             });
+        } else {
+            visit::visit_item_impl(self, block);
         }
     }
 }

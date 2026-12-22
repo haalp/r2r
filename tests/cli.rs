@@ -231,9 +231,15 @@ fn what_is_inside_a_cfg_module_is_conditional_too() {
 }
 
 fn blockers(source: &str) -> Vec<(&'static str, usize)> {
-    scan_file("src/lib.rs", source)
-        .findings
+    let scan = scan_file("src/lib.rs", source);
+    // A file alone declares none of the names that a pending finding waits for.
+    let pending = scan
+        .pending
         .iter()
+        .filter(|(name, _)| name.starts_with("type "));
+    scan.findings
+        .iter()
+        .chain(pending.map(|(_, finding)| finding))
         .filter(|f| f.severity == Severity::Blocker)
         .map(|f| (f.rule, f.line))
         .collect()
@@ -633,4 +639,34 @@ fn a_final_method_that_another_one_calls_is_moved() {
         "{after}"
     );
     assert_eq!(blockers(&after), []);
+}
+
+#[test]
+fn a_comparison_that_cmp_uses_is_moved() {
+    let after = fixed("impl PartialOrd for A {\n    fn partial_cmp(&self, o: &A) -> Option<Ordering> { Some(self.cmp(o)) }\n    fn lt(&self, o: &A) -> bool { !self.ge(o) }\n    fn ge(&self, o: &A) -> bool { self.0 >= o.0 }\n}\nimpl Ord for A {\n    fn cmp(&self, o: &A) -> Ordering { if *self < *o { Less } else { Greater } }\n}\n");
+    assert!(after.contains("if self.r2r_lt(o) { Less }"), "{after}");
+    assert!(
+        after.contains("fn r2r_lt(&self, o: &A) -> bool { !self.r2r_ge(o) }"),
+        "{after}"
+    );
+    assert_eq!(blockers(&after), []);
+}
+
+#[test]
+fn a_static_mut_becomes_a_cell() {
+    let after = fixed("static mut N: u32 = 0;\nfn f() -> u32 { unsafe { N += 1; N } }\n");
+    assert!(
+        after.contains("static N: R2rn = R2rn(core::cell::UnsafeCell::new(0));"),
+        "{after}"
+    );
+    assert!(
+        after.contains("unsafe { (*N.0.get()) += 1; (*N.0.get()) }"),
+        "{after}"
+    );
+    assert_eq!(blockers(&after), []);
+}
+
+#[test]
+fn code_for_tests_does_not_block() {
+    assert_eq!(blockers("#[cfg(test)]\nmod tests { static mut A: u8 = 0; }\n#[test]\nfn t() { static mut B: u8 = 0; }\n#[cfg(not(test))]\nmod m { static mut C: u8 = 0; }"), [("S001", 6)]);
 }

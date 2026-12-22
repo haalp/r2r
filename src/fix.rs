@@ -362,6 +362,16 @@ fn plan(
             .into_iter()
             .map(|(path, edit)| (path.clone(), relative(out, &path), edit)),
     );
+    // Of edits that overlap, the later ones wait for the next round.
+    planned.sort_by(|(a, _, x), (b, _, y)| (a, x.range.start).cmp(&(b, y.range.start)));
+    let mut end = (PathBuf::new(), 0);
+    planned.retain(|(path, _, edit)| {
+        let free = *path != end.0 || edit.range.start >= end.1;
+        if free {
+            end = (path.clone(), edit.range.end);
+        }
+        free
+    });
     // What failed once would fail again.
     planned.retain(|(_, name, edit)| {
         !dropped
@@ -621,8 +631,21 @@ pub fn edits(source: &str, folder: &Path) -> Vec<Edit> {
         folder,
         edits: Vec::new(),
         local_uses: Vec::new(),
+        orders: Vec::new(),
     };
+    for item in &file.items {
+        if let syn::Item::Impl(block) = item {
+            if block
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, path, _)| path.is_ident("Ord"))
+            {
+                fixer.orders.push(block.clone());
+            }
+        }
+    }
     fixer.visit_file(&file);
+    fixer.static_muts(&file);
     fixer.edits
 }
 
@@ -632,6 +655,8 @@ struct Fixer<'a> {
     edits: Vec<Edit>,
     /// For each enclosing block, the names that its `use`s bring in, with their full paths.
     local_uses: Vec<BTreeMap<String, String>>,
+    /// The file's impls of `Ord`.
+    orders: Vec<syn::ItemImpl>,
 }
 
 impl Fixer<'_> {
@@ -684,14 +709,53 @@ fn slice_cast(expression: &syn::Expr) -> Option<(&syn::Expr, &syn::TypePtr, &syn
     let syn::Type::Slice(slice) = &*pointer.elem else {
         return None;
     };
-    if pointer.mutability.is_some() {
-        return None;
-    }
     let mut inner = &*cast.expr;
     if let syn::Expr::Cast(_) = inner {
         inner = slice_cast(inner)?.0;
     }
     Some((inner, pointer, &slice.elem))
+}
+
+/// Comparisons of `self` with a parameter by an operator, with the method each one calls.
+struct Operators<'a> {
+    source: &'a str,
+    found: Vec<(Range<usize>, &'static str, String)>,
+}
+
+impl<'ast> Visit<'ast> for Operators<'_> {
+    fn visit_expr_binary(&mut self, binary: &'ast syn::ExprBinary) {
+        let method = match binary.op {
+            syn::BinOp::Lt(_) => "lt",
+            syn::BinOp::Le(_) => "le",
+            syn::BinOp::Gt(_) => "gt",
+            syn::BinOp::Ge(_) => "ge",
+            _ => return visit::visit_expr_binary(self, binary),
+        };
+        let name = |expression: &syn::Expr| -> Option<String> {
+            let inner = match expression {
+                syn::Expr::Unary(unary) => &*unary.expr,
+                other => other,
+            };
+            match inner {
+                syn::Expr::Path(path) => path.path.get_ident().map(ToString::to_string),
+                _ => None,
+            }
+        };
+        let (Some(left), Some(right)) = (name(&binary.left), name(&binary.right)) else {
+            return visit::visit_expr_binary(self, binary);
+        };
+        if left != "self" && right != "self" {
+            return;
+        }
+        let deref = |e: &syn::Expr| matches!(e, syn::Expr::Unary(_));
+        if deref(&binary.left) != deref(&binary.right) {
+            return;
+        }
+        let range = binary.span().byte_range();
+        debug_assert!(range.end <= self.source.len());
+        self.found
+            .push((range, method, format!("{left}.r2r_{method}({right})")));
+    }
 }
 
 /// The places where a method is called by one of some names.
@@ -792,7 +856,7 @@ impl Fixer<'_> {
             .as_ref()
             .map_or("", |clause| &self.source[clause.span().byte_range()]);
         let text = format!(
-            "{}\n\nimpl{generics} {} {bounds} {{\n{inherent}}}",
+            "{}\n\n#[allow(dead_code)]\nimpl{generics} {} {bounds} {{\n{inherent}}}",
             replace(&self.source[whole.clone()], edits),
             self.text(&*block.self_ty),
         );
@@ -811,7 +875,231 @@ impl Fixer<'_> {
     }
 }
 
+impl Fixer<'_> {
+    /// `Ord::cmp` may be written with `<`, which calls the type's own `lt`. If that
+    /// goes, the trait's `lt` calls `partial_cmp`, which may call `cmp` again. So the
+    /// type keeps its comparisons as methods, and `cmp` calls those.
+    fn move_comparisons(&mut self, block: &syn::ItemImpl, name: &str) -> bool {
+        if name != "PartialOrd" {
+            return false;
+        }
+        let target = self.text(&*block.self_ty).to_owned();
+        let Some(order) = self
+            .orders
+            .iter()
+            .find(|order| self.source[order.self_ty.span().byte_range()] == target)
+            .cloned()
+        else {
+            return false;
+        };
+        let mut operators = Operators {
+            source: self.source,
+            found: Vec::new(),
+        };
+        operators.visit_item_impl(&order);
+        let written: Vec<&syn::ImplItemFn> = block
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(f)
+                    if ["lt", "le", "gt", "ge"].iter().any(|m| f.sig.ident == *m) =>
+                {
+                    Some(f)
+                }
+                _ => None,
+            })
+            .collect();
+        operators
+            .found
+            .retain(|(_, method, _)| written.iter().any(|f| f.sig.ident == *method));
+        if operators.found.is_empty() {
+            return false;
+        }
+
+        let (one, two) = (block.span().byte_range(), order.span().byte_range());
+        let whole = one.start.min(two.start)..one.end.max(two.end);
+        let mut edits: Vec<(Range<usize>, String)> = operators
+            .found
+            .iter()
+            .map(|(range, _, text)| (range.clone(), text.clone()))
+            .collect();
+        let mut inherent = String::new();
+        for function in &written {
+            let range = function.span().byte_range();
+            let mut calls = Calls {
+                names: &["lt", "le", "gt", "ge"],
+                on_self: true,
+                found: Vec::new(),
+            };
+            calls.visit_impl_item_fn(function);
+            let renames = calls
+                .found
+                .iter()
+                .chain([&function.sig.ident.span().byte_range()])
+                .map(|r| {
+                    (
+                        r.start - range.start..r.end - range.start,
+                        format!("r2r_{}", &self.source[r.clone()]),
+                    )
+                })
+                .collect();
+            inherent.push_str("    ");
+            inherent.push_str(&replace(&self.source[range.clone()], renames));
+            inherent.push('\n');
+            edits.push((self.whole_lines(range), String::new()));
+        }
+        let generics = if block.generics.params.is_empty() {
+            String::new()
+        } else {
+            self.source[block.generics.span().byte_range()].to_owned()
+        };
+        let bounds = block
+            .generics
+            .where_clause
+            .as_ref()
+            .map_or("", |clause| &self.source[clause.span().byte_range()]);
+        edits.push((
+            one.end..one.end,
+            format!("\n\n#[allow(dead_code)]\nimpl{generics} {target} {bounds} {{\n{inherent}}}"),
+        ));
+        for (place, _) in &mut edits {
+            *place = place.start - whole.start..place.end - whole.start;
+        }
+        let text = replace(&self.source[whole.clone()], edits);
+        let line = written[0].sig.span().start().line;
+        self.push(
+            "S014",
+            line,
+            whole,
+            text,
+            "moved the comparisons to methods of the type, since `Ord::cmp` uses them",
+        );
+        true
+    }
+
+    /// `let p: *const [u8] = ..;` that only the `debug_assert!` after it reads.
+    fn unused_but_asserted(&mut self, block: &syn::Block) {
+        for pair in block.stmts.windows(2) {
+            let (syn::Stmt::Local(local), syn::Stmt::Macro(assert)) = (&pair[0], &pair[1]) else {
+                continue;
+            };
+            let syn::Pat::Type(pattern) = &local.pat else {
+                continue;
+            };
+            let (syn::Pat::Ident(name), syn::Type::Ptr(pointer)) = (&*pattern.pat, &*pattern.ty)
+            else {
+                continue;
+            };
+            let name = name.ident.to_string();
+            let after = &self.source
+                [assert.span().byte_range().end..block.brace_token.span.close().byte_range().start];
+            if assert.mac.path.is_ident("debug_assert") && !after.contains(&name) {
+                let range = local.span().byte_range().start..assert.span().byte_range().end;
+                self.push(
+                    "S015",
+                    pointer.span().start().line,
+                    self.whole_lines(range),
+                    String::new(),
+                    format!("deleted `{name}`, which only a `debug_assert!` read"),
+                );
+            }
+        }
+    }
+
+    /// `static mut X: T` as a static cell that is `Sync` by an unsafe impl, which
+    /// is what `static mut` promises too. Each use of X becomes a place in it.
+    fn static_muts(&mut self, file: &syn::File) {
+        struct Statics(Vec<syn::ItemStatic>);
+        impl<'ast> Visit<'ast> for Statics {
+            fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+                if matches!(item.mutability, syn::StaticMutability::Mut(_)) {
+                    self.0.push(item.clone());
+                }
+            }
+        }
+        struct Uses<'a>(&'a str, Vec<Range<usize>>);
+        impl<'ast> Visit<'ast> for Uses<'_> {
+            fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+                if path.path.is_ident(self.0) {
+                    self.1.push(path.span().byte_range());
+                }
+            }
+            fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
+                let names = BTreeMap::from([(self.0.to_owned(), String::new())]);
+                let mut found = Vec::new();
+                uses_of(invocation.tokens.clone(), &names, &mut found);
+                self.1.extend(found.into_iter().map(|(range, _)| range));
+            }
+        }
+        let mut statics = Statics(Vec::new());
+        statics.visit_file(file);
+        // One at a time, as each edit covers the whole file.
+        let Some(item) = statics.0.first() else {
+            return;
+        };
+        let name = item.ident.to_string();
+        let mut uses = Uses(&name, Vec::new());
+        uses.visit_file(file);
+        let cell = format!("R2r{}", name.to_lowercase());
+        let ty = self.text(&*item.ty).to_owned();
+        let value = self.text(&*item.expr).to_owned();
+        let mut edits: Vec<(Range<usize>, String)> = uses
+            .1
+            .into_iter()
+            .map(|range| (range, format!("(*{name}.0.get())")))
+            .collect();
+        let whole = item.span().byte_range();
+        let head = item.static_token.span().byte_range().start;
+        edits.push((
+            head..whole.end,
+            format!("static {name}: {cell} = {cell}(core::cell::UnsafeCell::new({value}));"),
+        ));
+        edits.push((
+            whole.start..whole.start,
+            format!("#[allow(non_camel_case_types)]\nstruct {cell}(core::cell::UnsafeCell<{}>);\n// SAFETY: as for the `static mut` that this was: each use is in an unsafe block.\nunsafe impl Sync for {cell} {{}}\n", static_references(&ty)),
+        ));
+        let text = replace(self.source, edits);
+        self.push(
+            "S001",
+            item.span().start().line,
+            0..self.source.len(),
+            text,
+            format!("wrote `static mut {name}` as a static cell"),
+        );
+    }
+}
+
+/// A static's type may leave out `'static`, and a struct's field may not.
+fn static_references(ty: &str) -> String {
+    let mut out = String::new();
+    let mut rest = ty;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        if !rest.trim_start().starts_with('\'') {
+            out.push_str("'static ");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 impl<'ast> Visit<'ast> for Fixer<'_> {
+    fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
+        // It only tells a debugger how to show a type.
+        if attribute.path().is_ident("debugger_visualizer") {
+            let line = attribute.path().span().start().line;
+            let range = self.whole_lines(attribute.span().byte_range());
+            self.push(
+                "S008",
+                line,
+                range,
+                String::new(),
+                "deleted `debugger_visualizer`",
+            );
+        }
+    }
+
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         if let Some((_, path, _)) = &block.trait_ {
             let name = path
@@ -823,7 +1111,8 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
                 .iter()
                 .find(|(of, _)| *of == name)
                 .map_or(&[][..], |(_, methods)| *methods);
-            let moved = self.move_finals(block, &name, finals);
+            let moved =
+                self.move_finals(block, &name, finals) || self.move_comparisons(block, &name);
             for item in &block.items {
                 let syn::ImplItem::Fn(function) = item else {
                     continue;
@@ -884,15 +1173,19 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
     }
 
     fn visit_expr_reference(&mut self, reference: &'ast syn::ExprReference) {
-        // `&*(slice as *const [A] as *const [B])`
-        if let (None, syn::Expr::Unary(unary)) = (&reference.mutability, &*reference.expr) {
+        // `&*(slice as *const [A] as *const [B])`, or the same with `mut`.
+        if let syn::Expr::Unary(unary) = &*reference.expr {
+            let (function, pointer_of) = match reference.mutability {
+                Some(_) => ("from_raw_parts_mut", "as_mut_ptr"),
+                None => ("from_raw_parts", "as_ptr"),
+            };
             if let (syn::UnOp::Deref(_), syn::Expr::Paren(paren)) = (&unary.op, &*unary.expr) {
                 if let Some((slice, pointer, element)) = slice_cast(&paren.expr) {
                     // The slice is named twice in the result, so it has to be a plain name.
                     if matches!(slice, syn::Expr::Path(_)) {
                         let slice = self.text(slice);
                         let text = format!(
-                            "core::slice::from_raw_parts({slice}.as_ptr().cast::<{}>(), {slice}.len())",
+                            "core::slice::{function}({slice}.{pointer_of}().cast::<{}>(), {slice}.len())",
                             self.text(element)
                         );
                         self.push(
@@ -910,6 +1203,7 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.unused_but_asserted(block);
         self.local_uses.push(block_uses(block));
         visit::visit_block(self, block);
         self.local_uses.pop();

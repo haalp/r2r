@@ -216,6 +216,8 @@ pub struct FileScan {
     /// Modules declared as `#[cfg(..)] mod name;`, with whether the `cfg` is
     /// known to be false. Their files are erased or conditional with them.
     pub cfg_modules: Vec<(String, bool)>,
+    /// Those of them that are for tests alone.
+    pub test_modules: Vec<String>,
     pub needs_const_eval: bool,
     pub stats: Stats,
 }
@@ -251,6 +253,7 @@ pub fn scan_file_with(relative: &str, source: &str, features: &BTreeSet<String>)
         scan,
         seen_words: BTreeSet::new(),
         cfg_depth: 0,
+        test_depth: 0,
         first_unsafe: 0,
         local_uses: Vec::new(),
         seen_random_state: false,
@@ -502,6 +505,28 @@ pub(crate) fn eval_cfg(meta: &Meta, features: &BTreeSet<String>) -> Option<bool>
     }
 }
 
+/// Rattle builds a library apart from its tests, so this stops only those.
+pub(crate) const TESTS_ONLY: &str = " It is in code for tests, so the crate builds without it.";
+
+/// Whether an item is there only when tests are built.
+fn is_for_tests(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|a| {
+        a.path().is_ident("test")
+            || (a.path().is_ident("cfg")
+                && a.parse_args::<Meta>().is_ok_and(|meta| needs_test(&meta)))
+    })
+}
+
+fn needs_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|parts| parts.iter().any(needs_test)),
+        _ => false,
+    }
+}
+
 /// The verdict on an item's `cfg` attributes together.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gate {
@@ -520,6 +545,8 @@ struct Visitor<'a> {
     seen_words: BTreeSet<&'static str>,
     /// How many enclosing items carry a `cfg`.
     cfg_depth: usize,
+    /// How many enclosing items are for tests alone.
+    test_depth: usize,
     /// The line of the file's first unsafe block.
     first_unsafe: usize,
     /// For each enclosing block, the names that its own `use`s bring in.
@@ -535,6 +562,13 @@ impl Visitor<'_> {
         span: Span,
         message: impl Into<String>,
     ) {
+        let mut message = message.into();
+        let severity = if severity == Severity::Blocker && self.test_depth > 0 {
+            message.push_str(TESTS_ONLY);
+            Severity::Review
+        } else {
+            severity
+        };
         self.scan.findings.push(Finding::new(
             rule,
             severity,
@@ -1028,6 +1062,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         };
         let gate = gate(attributes, self.features);
         if let syn::Item::Mod(module) = item {
+            if module.content.is_none() && is_for_tests(attributes) {
+                self.scan.test_modules.push(module.ident.to_string());
+            }
             if gate != Gate::Open && module.content.is_none() {
                 self.scan
                     .cfg_modules
@@ -1048,8 +1085,17 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         // What is inside an item under a `cfg` is under it too.
         let conditional = gate == Gate::Unknown;
         self.cfg_depth += usize::from(conditional);
+        let tests = is_for_tests(attributes);
+        self.test_depth += usize::from(tests);
         visit::visit_item(self, item);
+        self.test_depth -= usize::from(tests);
         self.cfg_depth -= usize::from(conditional);
+        if let syn::Item::Struct(syn::ItemStruct { ident, .. })
+        | syn::Item::Enum(syn::ItemEnum { ident, .. })
+        | syn::Item::Type(syn::ItemType { ident, .. }) = item
+        {
+            self.scan.declared_macros.push(format!("type {ident}"));
+        }
     }
 
     // Attributes are handled where their item is known, so that `repr` can tell
@@ -1231,11 +1277,13 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 syn::Type::Path(target) => {
                     let name = target.path.segments.last().map(|s| s.ident.to_string());
                     if let Some(name) = name.filter(|n| OPAQUE_UNSIZED.contains(&n.as_str())) {
-                        self.push(
+                        // The crate may have a type of that name itself.
+                        self.pend(
+                            format!("type {name}"),
                             "S016",
-                            Severity::Blocker,
                             block.self_ty.span(),
                             format!("an impl of a trait for `{name}` is refused, since `{name}` has no size. Write it for `&{name}`."),
+                            self.cfg_depth > 0,
                         );
                     }
                 }

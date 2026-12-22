@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::finding::{Finding, Severity};
 use crate::manifest::Manifest;
-use crate::rules::{scan_file_with, FileScan, Stats};
+use crate::rules::{scan_file_with, FileScan, Stats, TESTS_ONLY};
 
 /// The result of scanning one crate.
 #[derive(Debug, Clone, Serialize)]
@@ -79,8 +79,13 @@ pub fn scan_crate_with(manifest: &Manifest, requested: &[String], default: bool)
     // worked out once all files are read.
     let mut conditional: Vec<String> = Vec::new();
     let mut erased: Vec<String> = Vec::new();
+    let mut for_tests: Vec<String> = Vec::new();
     for (name, scan) in &scans {
         let folder = module_folder(name);
+        for module in &scan.test_modules {
+            for_tests.push(format!("{folder}{module}.rs"));
+            for_tests.push(format!("{folder}{module}/"));
+        }
         for (module, is_erased) in &scan.cfg_modules {
             let list = if *is_erased {
                 &mut erased
@@ -112,7 +117,14 @@ pub fn scan_crate_with(manifest: &Manifest, requested: &[String], default: bool)
             continue;
         }
         needs_const_eval |= scan.needs_const_eval;
-        findings.extend(scan.findings.iter().cloned());
+        let in_tests = under(&for_tests, name);
+        findings.extend(scan.findings.iter().cloned().map(|mut finding| {
+            if in_tests && finding.severity == Severity::Blocker {
+                finding.severity = Severity::Review;
+                finding.message.push_str(TESTS_ONLY);
+            }
+            finding
+        }));
         let in_cfg_module = under(&conditional, name);
         findings.extend(
             scan.pending
