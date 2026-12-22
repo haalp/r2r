@@ -39,7 +39,13 @@ Each rule comes from Rattle's own documentation at its initial release (`anthrop
 | `S016` | Blocker | A trait impl for `OsStr`, `Path`, `CStr` or a `dyn`, and an associated type set to one of the first three | Build |
 | `S017` | Blocker | A `thread_local!` with a name that a `use` in the same block brings in | Build |
 | `S018` | Blocker | `Self::..` as a result in an impl for `str` or a slice | Build (`heck`) |
-| `S019` | Blocker | An impl for `str` or a slice, of another crate's trait or with an associated type. `PartialEq` or `PartialOrd` with `str`, a slice or a `dyn` as its argument. | `rattle/compiler/resolve/src/headers/sizes.rt`, `rattle/tests/errors/missing/unsized_headers.stderr` |
+| `S019` | Blocker | An impl for `str` or a slice, of another crate's trait or with an associated type. `str`, a slice or a `dyn` as the argument of any trait but `AsRef`, `AsMut` and `Borrow`. | `rattle/compiler/resolve/src/headers/sizes.rt`, `rattle/tests/errors/missing/unsized_headers.stderr`, and build |
+| `S020` | Blocker | `include!` | Build (`thiserror`) |
+| `S021` | Blocker | An associated constant that is computed from a generic parameter, or in a trait from `Self`. Passing on a bound's constant as it is works. | Build (`num-traits`, `memchr`, `libm`, `lazy_static`) |
+| `S022` | | A macro whose body declares `mod name;`. `scan` doesn't report it yet; `fix` writes it out. | Build (`serde_core`) |
+| `S023` | Blocker | An `extern` block that isn't `unsafe extern` | Build (`libc`) |
+| `S024` | Blocker | `ONCE_INIT`, which the library lacks | Build (`lazy_static`) |
+| `S028` | Blocker | A C function with a variable number of arguments | Build (`libc`) |
 | `S030` | Info | A `cfg` that never holds on x86-64 Linux | `rattle/tests/dialect/README.md`, "Conditions" |
 | `S031` | Review | `target_feature`, which never holds | same |
 | `S032` | Review | `#![feature(..)]` | |
@@ -59,3 +65,7 @@ A `cfg` is worked out where it can be: Rattle's target is x86-64 Linux, and the 
 ## Set by `port`
 
 `port` writes `const_eval = True` when a constant, a static or a `const` block calls a function, or a macro's body declares a constant. Rattle then refuses the crate without it (build).
+
+## Steps of `fix` with a number and no finding
+
+These are things that only a build showed, and that `fix` does to every crate where they apply: `S025` writes `dyn` in an old edition's bare trait objects, `S026` drops `#![crate_name]`, `S027` (with `--bold`) writes a fixed number for a function's address, and `S029` writes `crate::` in the 2015 edition's paths.

@@ -51,8 +51,6 @@ pub struct Edit {
     pub rule: &'static str,
     /// The line of the finding that this fixes.
     pub line: usize,
-    /// Its column, where that is known, or zero.
-    pub column: usize,
     pub range: Range<usize>,
     pub text: String,
     /// What to try if `text` doesn't compile, as in a crate without `std`.
@@ -611,7 +609,11 @@ fn write_edits(
             .filter(|((of, _, _), keep)| **keep && of == path)
             .map(|((_, _, edit), _)| edit)
             .collect();
-        fs::write(path, apply(source, &chosen))?;
+        // An untouched file keeps its time, so Cargo doesn't check its crate again.
+        let new = apply(source, &chosen);
+        if fs::read_to_string(path).ok().as_ref() != Some(&new) {
+            fs::write(path, new)?;
+        }
     }
     Ok(())
 }
@@ -735,7 +737,6 @@ impl Fixer<'_> {
         self.edits.push(Edit {
             rule,
             line,
-            column: 0,
             range,
             text,
             otherwise: None,

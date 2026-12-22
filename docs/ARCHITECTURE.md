@@ -18,16 +18,19 @@ Cargo crate
  2. port ──► src/ + BUILD.bazel + MODULE.bazel + .bazelversion
     │
     ▼
- 3. build ─► Rattle's own errors and open goals, as findings          (planned)
+ 3. fix ───► a copy with edits, each accepted by Cargo          (`tree` does this for every dependency)
     │
     ▼
- 4. fix ───► a copy with safe edits, and Cargo referees
+ 4. build ─► Rattle's own errors and open goals                  (you run Bazel)
     │
     ▼
- 5. lift ──► .rs becomes .rt with #![dialect(Rust)], ready for contracts (planned)
+ 5. cut ───► what Rattle refused is taken out of the copy, with Cargo as the judge. Then build again.
+    │
+    ▼
+ 6. lift ──► .rs becomes .rt with #![dialect(Rust)], ready for contracts (planned)
 ```
 
-Stages 1 and 2 are deterministic and need no Rattle toolchain, so they run anywhere and in milliseconds. Stage 3 onward needs Rattle built on x86-64 Linux.
+Stages 1 to 3 need no Rattle toolchain. Stages 1 and 2 run in milliseconds, and stage 3 takes as long as Cargo does. Stage 4 needs Rattle built on x86-64 Linux.
 
 ### 1. scan
 
@@ -53,34 +56,36 @@ Two details keep the false alarms down:
 
 A Rattle package holds one crate. If the Cargo crate has both a library and a binary, `--root` chooses, and the other root stays behind.
 
-### 3. build (done by hand, to be automated)
+### 3. fix
 
-This was done by hand for 32 crates, and gave rules `S015` to `S017`, `S034`, `S035` and the `const_eval` detection. `docs/RESULTS.md` has the outcome. The plan is to automate it: run `bazel build` on the ported crate and parse what Rattle prints: refused syntax, missing library methods, and goals that it couldn't prove. Each becomes a finding with the same shape as stage 1's. Each one that stage 1 missed is a candidate for a new static rule, so the scanner gets better with every crate.
+`fix.rs` copies the crate and edits the copy by position, so comments and layout stay. It plans an edit only where the scan has a blocker of that rule on that line. All edits go in at once, and if `cargo check` fails, they are added by halves, down to single ones, and those that break it are dropped. The crate's tests are counted before and after.
 
-This stage is also the test of the scanner. A crate that scans as ready and then fails to build is a bug here.
+- **Build scripts** (`pin.rs`). Cargo runs the script once. The `cfg`s and variables that it set are written into the source, the code that it generated is copied into `src/`, and the script goes.
+- **Derives** (`expand.rs`). A throwaway binary in the same package holds the type, and `rustc` prints what the macro makes of it. So any derive works, and not a list of known ones. Then the dependency on the macro goes.
+- **Whole-crate steps** (`steps.rs`): module macros, computed constants, old editions, and x86's own instructions, where a crate has portable code beside them.
+- **`--bold`** (`bold.rs`) also takes things away, such as `impl Serialize for Path`. The report says `REMOVED` for each.
 
-### 4. fix
+`tree.rs` does this for a crate and everything that it depends on, as `cargo metadata` resolves it. It writes one folder that both Bazel and Cargo build. In Cargo the copies replace the crates.io versions through `[patch]`, and `tree` checks that Cargo really took them. A crate that lost something which another one needs is ported again with what its users see left alone.
 
-`fix.rs` copies the crate and edits the copy by position, so comments and layout stay. It plans an edit only where the scan has a blocker of that rule on that line. All edits go in at once, and if `cargo check` fails, they are added one at a time and the ones that break it are dropped. The tests are counted before and after.
+### 4 and 5. build, then cut
 
-The next step is an agent for what has no safe edit, such as a `static mut`, a derive or a dependency:
+The scanner knows only the rules that someone wrote down. `cut.rs` reads the output of `bazel build -k` instead. For each error it takes out the smallest thing around it: a name in a `use`, a function, an impl. If Cargo then finds that something else needed that, it goes too, up to 24 things. If that doesn't end, everything comes back and the crate stays blocked. Rattle stops at a crate's first errors, so this takes a few rounds.
 
-An agent takes the findings as its task list and edits **the Rust source**, not the port. That keeps `cargo test` as the referee: after each edit, the crate's own tests have to pass as before. Typical edits are a `static mut` to an atomic, a derive to a handwritten impl, and a dependency to a ported copy.
+A cut crate is **not** the crate that was published. It has less in it, and the report lists what. Cargo only says that nothing in this tree needed it.
 
-### 5. lift (planned)
+### 6. lift (planned)
 
 Rename a file from `.rs` to `.rt`, add `#![dialect(Rust)]`, and rename what a `.rt` file can't spell (`ghost`, `requires`, `ensures`, `gen`). The file then means the same, and can take its first contract. Rule `S040` already reports those names.
 
 ### After that
 
-- **deps**: read `cargo metadata`, port each crate of the graph in dependency order, and wire them together with `deps`.
 - **contracts**: propose `requires` and `ensures` from a function's panics and tests, and hand the proofs to Rattle's own agent skill.
 
 ## Design rules
 
 - **Every rule cites Rattle's documentation.** A rule without a source is a guess. `docs/RULES.md` has them.
 - **Say what was not checked.** A file that doesn't parse is reported and skipped. "Ready" means no known rule fired.
-- **Never change a source file's meaning silently.** `port` copies bytes. Stages that edit will show a diff.
+- **Never change a source file's meaning silently.** `port` copies bytes. `fix`, `tree` and `cut` work on a copy and list their edits.
 - **Fast enough to run on every save.** One pass per file, no type checking, and all cores.
 
 ## Known gaps
@@ -88,7 +93,7 @@ Rename a file from `.rs` to `.rt`, add `#![dialect(Rust)]`, and rename what a `.
 - Code inside a macro's body or a macro call's arguments is not parsed, so a `static mut` there is missed.
 - A blocker under a `cfg` that depends on the build, such as `cfg(test)`, is reported as a blocker, unless it is an unknown macro.
 - Open proof goals can't be predicted. Unsafe code usually leaves some, and safe code sometimes does: a loop, or a pointer to a generic function.
-- Impls that a macro writes are not seen. `either` has some for `str` (`AsRef<$t>`), so its fixed copy may still be refused.
+- Impls that a macro writes are not seen by `scan`. `cut` takes out the macro's call.
 - Attributes on statements, expressions and parameters are not checked.
 - Rattle's library lacks the rarer methods of the usual types. No rule covers that yet, since only a build can tell.
 - The rules follow Rattle's initial release (`3237c14`, 17 December 2026).

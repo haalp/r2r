@@ -17,7 +17,6 @@ use syn::visit::{self, Visit};
 
 use crate::cargo::{Cargo, Undo};
 use crate::finding::Severity;
-use crate::fix::{try_edits, Edit, Planned};
 use crate::manifest::Manifest;
 use crate::pin::replace;
 use crate::scan::scan_crate_with;
@@ -122,34 +121,34 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
         removed: Vec::new(),
         kept: Vec::new(),
     };
-    let mut by_file: BTreeMap<PathBuf, BTreeSet<Place>> = BTreeMap::new();
-    let mut folders = BTreeSet::new();
+    // By crate: where Rattle's errors are, and then what the scanner knows. Rattle
+    // stops at a crate's first errors, so both go in the same round.
+    let mut by_crate: BTreeMap<String, Vec<At>> = BTreeMap::new();
     for (message, file, place) in errors(&text) {
         let path = tree.join(&file);
-        if !path.is_file() || file.starts_with("external/") {
+        let Some((folder, _)) = file.split_once('/').filter(|_| path.is_file()) else {
+            continue;
+        };
+        if folder == "external" {
             continue;
         }
-        if message.contains("a generic bound suggests but doesn't force") {
-            if let Some(what) = name_the_trait(&cargo, &path, place)? {
-                report.repaired.push((format!("{file}:{}", place.0), what));
-                continue;
-            }
+        let repair = if message.contains("a generic bound suggests but doesn't force") {
+            name_the_trait(&cargo, &path, place)?
+        } else if message.contains("`char` doesn't implement `TryFrom<u8>`") {
+            byte_to_char(&cargo, &path, place)?
+        } else {
+            None
+        };
+        match repair {
+            Some(what) => report.repaired.push((format!("{file}:{}", place.0), what)),
+            None => by_crate
+                .entry(folder.to_owned())
+                .or_default()
+                .push((path, place.0, place.1)),
         }
-        if message.contains("`char` doesn't implement `TryFrom<u8>`") {
-            if let Some(what) = byte_to_char(&cargo, &path, place)? {
-                report.repaired.push((format!("{file}:{}", place.0), what));
-                continue;
-            }
-        }
-        if let Some((folder, _)) = file.split_once('/') {
-            folders.insert(folder.to_owned());
-        }
-        by_file.entry(path).or_default().insert(place);
     }
-    // Rattle stops at a crate's first errors, so what the scanner knows of the
-    // same crates goes in the same round.
     let compiled: BTreeSet<PathBuf> = cargo.all_compiled_files()?.into_iter().collect();
-    for folder in &folders {
+    for (folder, places) in &mut by_crate {
         let dir = tree.join(folder);
         let features = features_in(&dir);
         for finding in scan_crate_with(&Manifest::load(&dir)?, &features, false)?.findings {
@@ -157,46 +156,78 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
             if finding.severity == Severity::Blocker
                 && finding.rule.starts_with('S')
                 && compiled.contains(&path)
+                && !places
+                    .iter()
+                    .any(|(of, line, _)| *of == path && *line == finding.line)
             {
-                by_file.entry(path).or_default().insert((finding.line, 0));
+                places.push((path, finding.line, 0));
             }
         }
     }
 
-    // First the smallest thing around each error, all at once where that works.
-    let planned = plan(&tree, &by_file)?;
-    let (removed, mut left) = if planned.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        try_edits(&cargo, planned)?
-    };
-    for (name, edit) in removed {
-        report
-            .removed
-            .push((format!("{name}:{}", edit.line), edit.what));
-    }
-    // Then what is needed, together with what needs it.
-    left.sort_by(|a, b| (&a.0, a.1.line).cmp(&(&b.0, b.1.line)));
-    // Rattle refuses a crate for one thing as well as for ten, so once one has
-    // to stay, taking out the rest of that crate gains nothing.
-    let mut hopeless = BTreeSet::new();
-    for (name, edit) in left {
-        let folder = name.split('/').next().unwrap_or_default().to_owned();
-        if hopeless.contains(&folder) {
+    for (_, places) in by_crate {
+        if let Some((gone, _)) = cascade(&cargo, &tree, places.clone())? {
+            report.removed.extend(gone);
             continue;
         }
-        let place = (edit.line, edit.column);
-        match cascade(&cargo, &tree, &tree.join(&name), place)? {
-            Some(gone) => report.removed.extend(gone),
-            None => {
-                hopeless.insert(folder);
-                report
-                    .kept
-                    .push((format!("{name}:{}", edit.line), edit.what));
+        // Rattle refuses a crate for one thing as well as for ten. So once one has
+        // to stay, taking out the rest of the crate gains nothing, and it comes back.
+        let mut done: Vec<Undo> = Vec::new();
+        let mut removed = Vec::new();
+        for (path, line, column) in places {
+            // An earlier cut can have taken this along.
+            let source = fs::read_to_string(&path)?;
+            let Some((_, what)) = around(&source, (line, column)).pop() else {
+                let empty = source
+                    .lines()
+                    .nth(line - 1)
+                    .is_none_or(|l| l.trim().is_empty());
+                if empty {
+                    continue;
+                }
+                stays(
+                    &tree,
+                    &path,
+                    line,
+                    "something that can't be cut",
+                    &mut report,
+                );
+                give_back(&mut done, &mut removed)?;
+                break;
+            };
+            match cascade(&cargo, &tree, vec![(path.clone(), line, column)])? {
+                Some((gone, undo)) => {
+                    removed.extend(gone);
+                    done.push(undo);
+                }
+                None => {
+                    stays(&tree, &path, line, &what, &mut report);
+                    give_back(&mut done, &mut removed)?;
+                    break;
+                }
             }
         }
+        report.removed.extend(removed);
     }
     Ok(report)
+}
+
+/// A file, a line and a column.
+type At = (PathBuf, usize, usize);
+
+fn stays(tree: &Path, path: &Path, line: usize, what: &str, report: &mut Report) {
+    let name = path.strip_prefix(tree).unwrap_or(path).display();
+    report
+        .kept
+        .push((format!("{name}:{line}"), what.to_owned()));
+}
+
+fn give_back(done: &mut Vec<Undo>, removed: &mut Vec<(String, String)>) -> Result<()> {
+    while let Some(undo) = done.pop() {
+        undo.undo()?;
+    }
+    removed.clear();
+    Ok(())
 }
 
 /// The features that the crate's `BUILD.bazel` turns on.
@@ -212,62 +243,29 @@ fn features_in(folder: &Path) -> Vec<String> {
         .collect()
 }
 
-fn plan(tree: &Path, by_file: &BTreeMap<PathBuf, BTreeSet<Place>>) -> Result<Vec<Planned>> {
-    let mut planned: Vec<Planned> = Vec::new();
-    for (path, places) in by_file {
-        let source = fs::read_to_string(path)?;
-        let name = path.strip_prefix(tree)?.display().to_string();
-        for place in places {
-            let Some((range, what)) = around(&source, *place).pop() else {
-                continue;
-            };
-            let overlaps = planned.iter().any(|(of, _, edit)| {
-                of == path && edit.range.start < range.end && range.start < edit.range.end
-            });
-            if !overlaps {
-                planned.push((
-                    path.clone(),
-                    name.clone(),
-                    Edit {
-                        rule: "CUT",
-                        line: place.0,
-                        column: place.1,
-                        text: blank(&source[range.clone()]),
-                        range,
-                        otherwise: None,
-                        what,
-                    },
-                ));
-            }
-        }
-    }
-    Ok(planned)
-}
-
 /// Blank lines keep the numbers of the other errors right.
 fn blank(text: &str) -> String {
     "\n".repeat(text.matches('\n').count())
 }
 
-/// Removes the thing at a place, then whatever Cargo says broke by it, and so
+/// What went, by file and line, and how to bring it back.
+type Cut = (Vec<(String, String)>, Undo);
+
+/// Removes the thing at each place, then whatever Cargo says broke by it, and so
 /// on. Everything comes back if that doesn't end.
-fn cascade(
-    cargo: &Cargo,
-    tree: &Path,
-    path: &Path,
-    place: Place,
-) -> Result<Option<Vec<(String, String)>>> {
-    let folder = path
-        .strip_prefix(tree)
-        .ok()
+fn cascade(cargo: &Cargo, tree: &Path, places: Vec<At>) -> Result<Option<Cut>> {
+    let folder = places
+        .first()
+        .and_then(|(path, _, _)| path.strip_prefix(tree).ok())
         .and_then(|p| p.components().next())
         .map(|first| tree.join(first));
     let package = folder
         .and_then(|folder| Manifest::load(&folder).ok())
         .map(|manifest| format!("{}@{}", manifest.name, manifest.version));
+    let most = places.len() + MOST;
     let mut undo = Undo::default();
     let mut gone = Vec::new();
-    let mut next = vec![(path.to_owned(), place.0, place.1)];
+    let mut next = places;
     for _ in 0..DEPTH {
         let mut by_file: BTreeMap<PathBuf, BTreeSet<Place>> = BTreeMap::new();
         for (path, line, column) in next {
@@ -302,7 +300,7 @@ fn cascade(
                 undo.write(&path, replace(&source, edits))?;
             }
         }
-        if !progress || gone.len() > MOST {
+        if !progress || gone.len() > most {
             break;
         }
         // The crate by itself first: most cuts that can't work fail there.
@@ -314,7 +312,7 @@ fn cascade(
             errors = cargo.errors()?;
         }
         match errors {
-            None => return Ok(Some(gone)),
+            None => return Ok(Some((gone, undo))),
             // A failure that names no place, such as one of Cargo itself.
             Some(places) if places.is_empty() => break,
             Some(places) => next = places,

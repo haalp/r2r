@@ -127,7 +127,6 @@ fn addresses(source: &str) -> Vec<Edit> {
                 self.edits.push(Edit {
                     rule: "S027",
                     line: cast.span().start().line,
-                    column: 0,
                     range: cast.span().byte_range(),
                     text: "1usize".to_owned(),
                     otherwise: None,
@@ -182,7 +181,6 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 self.edits.push(Edit {
                     rule: "S010",
                     line,
-                    column: 0,
                     range: call.span().byte_range(),
                     text: format!("core::hint::black_box({value})"),
                     otherwise: None,
@@ -204,7 +202,6 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 self.edits.push(Edit {
                     rule: "S003",
                     line,
-                    column: 0,
                     range: attribute.span().byte_range(),
                     text: String::new(),
                     otherwise: None,
@@ -227,7 +224,6 @@ impl<'ast> Visit<'ast> for Impls<'_> {
             self.edits.push(Edit {
                 rule: "S016",
                 line: *line,
-                column: 0,
                 range: block.span().byte_range(),
                 text: String::new(),
                 otherwise: None,
@@ -406,7 +402,6 @@ fn without_unions(source: &str, file: &syn::File, line: usize) -> Option<Edit> {
     Some(Edit {
         rule: "S002",
         line,
-        column: 0,
         range: 0..source.len(),
         text: replace(source, edits),
         otherwise: None,
