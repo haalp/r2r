@@ -83,9 +83,12 @@ impl Cargo {
                     span = &span["expansion"]["span"];
                 }
                 let number = |key: &str| span[key].as_u64().unwrap_or(0) as usize;
-                let file = self
-                    .dir
-                    .join(span["file_name"].as_str().unwrap_or_default());
+                // Paths are from the workspace's root, which can be the folder above.
+                let name = span["file_name"].as_str().unwrap_or_default();
+                let mut file = self.dir.join(name);
+                if let Some(above) = self.dir.parent().filter(|_| !file.is_file()) {
+                    file = above.join(name);
+                }
                 let place = (file, number("line_start"), number("column_start"));
                 if !found.contains(&place) {
                     found.push(place);
