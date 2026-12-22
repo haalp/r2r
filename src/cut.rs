@@ -177,13 +177,23 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
     }
     // Then what is needed, together with what needs it.
     left.sort_by(|a, b| (&a.0, a.1.line).cmp(&(&b.0, b.1.line)));
+    // Rattle refuses a crate for one thing as well as for ten, so once one has
+    // to stay, taking out the rest of that crate gains nothing.
+    let mut hopeless = BTreeSet::new();
     for (name, edit) in left {
+        let folder = name.split('/').next().unwrap_or_default().to_owned();
+        if hopeless.contains(&folder) {
+            continue;
+        }
         let place = (edit.line, edit.column);
         match cascade(&cargo, &tree, &tree.join(&name), place)? {
             Some(gone) => report.removed.extend(gone),
-            None => report
-                .kept
-                .push((format!("{name}:{}", edit.line), edit.what)),
+            None => {
+                hopeless.insert(folder);
+                report
+                    .kept
+                    .push((format!("{name}:{}", edit.line), edit.what));
+            }
         }
     }
     Ok(report)
@@ -247,6 +257,14 @@ fn cascade(
     path: &Path,
     place: Place,
 ) -> Result<Option<Vec<(String, String)>>> {
+    let folder = path
+        .strip_prefix(tree)
+        .ok()
+        .and_then(|p| p.components().next())
+        .map(|first| tree.join(first));
+    let package = folder
+        .and_then(|folder| Manifest::load(&folder).ok())
+        .map(|manifest| format!("{}@{}", manifest.name, manifest.version));
     let mut undo = Undo::default();
     let mut gone = Vec::new();
     let mut next = vec![(path.to_owned(), place.0, place.1)];
@@ -287,8 +305,18 @@ fn cascade(
         if !progress || gone.len() > MOST {
             break;
         }
-        match cargo.errors()? {
+        // The crate by itself first: most cuts that can't work fail there.
+        let mut errors = None;
+        if let Some(package) = &package {
+            errors = cargo.errors_of(Some(package))?;
+        }
+        if errors.is_none() {
+            errors = cargo.errors()?;
+        }
+        match errors {
             None => return Ok(Some(gone)),
+            // A failure that names no place, such as one of Cargo itself.
+            Some(places) if places.is_empty() => break,
             Some(places) => next = places,
         }
     }

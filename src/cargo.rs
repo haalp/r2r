@@ -60,8 +60,16 @@ impl Cargo {
     /// Where rustc's errors are, as file, line and column. One inside a macro
     /// is where the macro is called. `None` if the crate compiles.
     pub fn errors(&self) -> Result<Option<Vec<(PathBuf, usize, usize)>>> {
-        let output = self
-            .command("check")
+        self.errors_of(None)
+    }
+
+    /// The same for one package of the tree, which is much faster to check.
+    pub fn errors_of(&self, package: Option<&str>) -> Result<Option<Vec<(PathBuf, usize, usize)>>> {
+        let mut command = self.command("check");
+        if let Some(package) = package {
+            command.args(["--package", package]);
+        }
+        let output = command
             .args(["--keep-going", "--message-format=json"])
             .output()
             .context("can't run cargo")?;
