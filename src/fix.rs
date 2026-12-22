@@ -761,15 +761,17 @@ impl<'ast> Visit<'ast> for Operators<'_> {
 /// The places where a method is called by one of some names.
 struct Calls<'a> {
     names: &'a [&'a str],
-    /// Whether only calls on `self` count.
+    /// Whether only calls on or with `self` count.
     on_self: bool,
     found: Vec<Range<usize>>,
 }
 
 impl<'ast> Visit<'ast> for Calls<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let on_self =
-            matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"));
+        let is_self =
+            |e: &syn::Expr| matches!(e, syn::Expr::Path(path) if path.path.is_ident("self"));
+        // `other.ge(self)` compares the same two values as `self.le(other)`.
+        let on_self = is_self(&call.receiver) || call.args.iter().any(is_self);
         if (on_self || !self.on_self) && self.names.iter().any(|name| call.method == *name) {
             self.found.push(call.method.span().byte_range());
         }
