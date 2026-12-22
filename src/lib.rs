@@ -5,10 +5,15 @@
 //! way Rattle's Bazel rules expect, and (later) lift files to `.rt` so that
 //! contracts can be added.
 
+pub mod bold;
+pub mod cargo;
+pub mod expand;
 pub mod finding;
 pub mod fix;
 pub mod manifest;
+pub mod pin;
 pub mod port;
 pub mod report;
 pub mod rules;
 pub mod scan;
+pub mod tree;

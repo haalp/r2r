@@ -16,6 +16,11 @@ pub struct Manifest {
     pub edition: Option<String>,
     pub features: BTreeMap<String, Vec<String>>,
     pub dependencies: Vec<String>,
+    /// Optional dependencies, each of which may be a feature of its own name.
+    pub optional: Vec<String>,
+    pub version: String,
+    /// The library's own name, if it isn't the package's.
+    pub lib_name: Option<String>,
     pub dev_dependencies: Vec<String>,
     pub build_script: bool,
     pub proc_macro: bool,
@@ -228,12 +233,30 @@ impl Manifest {
             }
         }
 
+        let optional = declared
+            .iter()
+            .filter(|(_, optional)| **optional)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let version = package
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0")
+            .to_owned();
+        let lib_name = lib_table
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
         Ok(Manifest {
             dir: dir.to_path_buf(),
             name,
             edition,
             features,
             dependencies,
+            optional,
+            version,
+            lib_name,
             dev_dependencies,
             build_script,
             proc_macro,
@@ -245,9 +268,7 @@ impl Manifest {
 
     /// The features that are on, after following each one to what it enables.
     ///
-    /// Entries that name a dependency (`dep:x`, `x/y`, or an optional
-    /// dependency's own name) are left out: they are not `cfg` features of
-    /// this crate's source.
+    /// An optional dependency that is on counts as a feature of its name.
     pub fn enabled_features(&self, requested: &[String], default: bool) -> Vec<String> {
         let mut on = BTreeSet::new();
         let mut queue: Vec<String> = requested.to_vec();
@@ -255,10 +276,19 @@ impl Manifest {
             queue.push("default".to_owned());
         }
         while let Some(feature) = queue.pop() {
-            if feature.contains('/') || feature.starts_with("dep:") {
+            if feature.starts_with("dep:") {
                 continue;
             }
+            // `x/y` turns x on too, and `x?/y` doesn't.
+            let feature = match feature.split_once('/') {
+                Some((of, _)) if of.ends_with('?') => continue,
+                Some((of, _)) => of.to_owned(),
+                None => feature,
+            };
             let Some(enables) = self.features.get(&feature) else {
+                if self.optional.contains(&feature) {
+                    on.insert(feature);
+                }
                 continue;
             };
             if on.insert(feature) {

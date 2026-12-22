@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use r2r::manifest::Manifest;
 use r2r::port::{self, Options, Root};
-use r2r::{fix, report, scan};
+use r2r::{fix, report, scan, tree};
 
 #[derive(Parser)]
 #[command(
@@ -56,6 +56,38 @@ enum Command {
         /// Check that the copy compiles, but don't run its tests.
         #[arg(long)]
         no_test: bool,
+        /// Also take away what has no equivalent: impls for `Path`, `OsStr`, `CStr` and `dyn`,
+        /// `PartialEq<str>`, and unions, which become structs of options.
+        #[arg(long)]
+        bold: bool,
+    },
+    /// Fix and lay out a crate with everything that it depends on.
+    ///
+    /// The result is one folder that both Bazel and Cargo can build. Cargo then
+    /// tests the crate against the fixed copies of its dependencies.
+    Tree {
+        /// The crate's folder, which holds Cargo.toml.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Where to write the crates.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Path to the rattle/ folder of your checkout of anthropics/rattle.
+        #[arg(long, default_value = "../rattle/rattle")]
+        rattle: String,
+        /// Features to turn on, besides the defaults.
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        /// Leave the default features off.
+        #[arg(long)]
+        no_default_features: bool,
+        /// Don't run any tests.
+        #[arg(long)]
+        no_test: bool,
+        /// Also take away what has no equivalent: impls for `Path`, `OsStr`, `CStr` and `dyn`,
+        /// `PartialEq<str>`, and unions, which become structs of options.
+        #[arg(long)]
+        bold: bool,
     },
     /// Lay a Cargo crate out as a Rattle crate with its Bazel files.
     Port {
@@ -120,6 +152,7 @@ fn run() -> Result<ExitCode> {
             features,
             no_default_features,
             no_test,
+            bold,
         } => {
             let report = fix::fix(&fix::Options {
                 path,
@@ -127,9 +160,36 @@ fn run() -> Result<ExitCode> {
                 features,
                 default_features: !no_default_features,
                 test: !no_test,
+                bold,
+                target: None,
             })?;
             print!("{}", report.human());
             Ok(if report.after.ready && report.tests.is_good() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+        Command::Tree {
+            path,
+            out,
+            rattle,
+            features,
+            no_default_features,
+            no_test,
+            bold,
+        } => {
+            let report = tree::tree(&tree::Options {
+                path,
+                out,
+                rattle,
+                features,
+                default_features: !no_default_features,
+                test: !no_test,
+                bold,
+            })?;
+            print!("{}", report.human());
+            Ok(if report.is_ready() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
@@ -158,6 +218,8 @@ fn run() -> Result<ExitCode> {
                 features,
                 default_features: !no_default_features,
                 force,
+                deps: Vec::new(),
+                module: true,
             };
             let ported = port::port(&manifest, &scan, &options)?;
             println!(

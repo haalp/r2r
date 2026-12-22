@@ -39,6 +39,8 @@ fn options(out: &Path) -> Options {
         features: Vec::new(),
         default_features: true,
         force: false,
+        deps: Vec::new(),
+        module: true,
     }
 }
 
@@ -599,6 +601,8 @@ fn fix_writes_a_copy_and_leaves_the_crate_alone() {
         features: Vec::new(),
         default_features: true,
         test: true,
+        bold: false,
+        target: None,
     })
     .unwrap();
     assert!(report.after.ready, "{}", report.human());
@@ -607,4 +611,14 @@ fn fix_writes_a_copy_and_leaves_the_crate_alone() {
     assert_eq!(report.tests, r2r::fix::Tests::Same(1));
     assert_eq!(fs::read_to_string(krate.join("lib.rs")).unwrap(), source);
     assert!(!krate.join("target").exists());
+}
+
+#[test]
+fn a_statement_under_a_false_cfg_is_not_scanned() {
+    assert_eq!(blockers("fn f() { unsafe {\n #[cfg(target_arch = \"aarch64\")]\n asm!(\"nop\");\n #[cfg(windows)]\n let x = { asm!(\"nop\") };\n #[cfg(unix)]\n asm!(\"nop\");\n} }"), [("S004", 7)]);
+}
+
+#[test]
+fn a_written_fold_is_a_blocker_and_a_written_nth_is_not() {
+    assert_eq!(blockers("impl Iterator for I {\n fn next(&mut self) -> Option<u8> { None }\n fn nth(&mut self, _: usize) -> Option<u8> { None }\n fn fold<B, F>(self, b: B, _: F) -> B { b }\n}"), [("S014", 4)]);
 }

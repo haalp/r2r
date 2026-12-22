@@ -14,7 +14,7 @@ use syn::{Attribute, Expr, Lit, Meta, Token};
 use crate::finding::{Finding, Severity};
 
 /// Derives that the dialect provides itself.
-const BUILTIN_DERIVES: &[&str] = &[
+pub(crate) const BUILTIN_DERIVES: &[&str] = &[
     "Clone",
     "Copy",
     "Debug",
@@ -27,7 +27,7 @@ const BUILTIN_DERIVES: &[&str] = &[
 ];
 
 /// Attributes that are part of the language, so never a macro.
-const BUILTIN_ATTRIBUTES: &[&str] = &[
+pub(crate) const BUILTIN_ATTRIBUTES: &[&str] = &[
     "allow",
     "automatically_derived",
     "bench",
@@ -77,7 +77,7 @@ const BUILTIN_ATTRIBUTES: &[&str] = &[
 
 /// Tool namespaces whose attributes the compiler ignores.
 /// `formatter` is Rattle's own, for crates that are already partly ported.
-const TOOL_NAMESPACES: &[&str] = &[
+pub(crate) const TOOL_NAMESPACES: &[&str] = &[
     "rustfmt",
     "clippy",
     "diagnostic",
@@ -103,13 +103,81 @@ const HAZARD_GLOBS: &[&str] = &[
 /// Library types with no size, which Rattle accepts only behind `&`, `Box` and the like.
 const UNSIZED_NAMES: &[&str] = &["str", "OsStr", "Path", "CStr"];
 
-/// Provided methods that Rattle marks `final`, by trait. An impl that writes
-/// one is refused. Each was confirmed with a build of Rattle 3237c14.
+/// Provided methods that Rattle's library marks `final`, by trait. An impl that
+/// writes one is refused. Read from `rattle/library` at 3237c14.
 pub(crate) const FINAL_METHODS: &[(&str, &[&str])] = &[
     ("Clone", &["clone_from"]),
     ("PartialEq", &["ne"]),
     ("PartialOrd", &["lt", "le", "gt", "ge"]),
     ("Ord", &["max", "min", "clamp"]),
+    (
+        "Iterator",
+        &[
+            "all",
+            "any",
+            "by_ref",
+            "chain",
+            "cloned",
+            "cmp",
+            "collect",
+            "copied",
+            "cycle",
+            "enumerate",
+            "eq",
+            "filter",
+            "filter_map",
+            "find",
+            "find_map",
+            "flat_map",
+            "flatten",
+            "fold",
+            "for_each",
+            "fuse",
+            "ge",
+            "gt",
+            "inspect",
+            "is_sorted",
+            "is_sorted_by",
+            "is_sorted_by_key",
+            "le",
+            "lt",
+            "map",
+            "map_while",
+            "max",
+            "max_by",
+            "max_by_key",
+            "min",
+            "min_by",
+            "min_by_key",
+            "ne",
+            "partial_cmp",
+            "partition",
+            "peekable",
+            "position",
+            "product",
+            "reduce",
+            "rev",
+            "rposition",
+            "scan",
+            "skip",
+            "skip_while",
+            "step_by",
+            "sum",
+            "take",
+            "take_while",
+            "try_fold",
+            "try_for_each",
+            "unzip",
+            "zip",
+        ],
+    ),
+    ("DoubleEndedIterator", &["rfind", "rfold", "try_rfold"]),
+    ("BuildHasher", &["hash_one"]),
+    ("RangeBounds", &["contains"]),
+    ("ToOwned", &["clone_into"]),
+    ("Write", &["by_ref", "write_fmt"]),
+    ("Read", &["by_ref", "bytes", "chain", "take"]),
+    ("BufRead", &["lines", "split"]),
 ];
 
 /// Library types that have no size and, unlike `str` and slices, can't even
@@ -380,7 +448,7 @@ fn tokens_declare_constant(tokens: proc_macro2::TokenStream) -> bool {
 /// What is known of a `cfg` before the build: Rattle's target is fixed, and
 /// the features come from the manifest. `None` means it depends on the build,
 /// as `test` and `debug_assertions` do.
-fn eval_cfg(meta: &Meta, features: &BTreeSet<String>) -> Option<bool> {
+pub(crate) fn eval_cfg(meta: &Meta, features: &BTreeSet<String>) -> Option<bool> {
     match meta {
         Meta::Path(path) => match path.get_ident()?.to_string().as_str() {
             "unix" => Some(true),
@@ -869,6 +937,25 @@ impl Visitor<'_> {
     }
 }
 
+/// The attributes of the expressions that can be statements of their own.
+fn attributes_of(expression: &syn::Expr) -> &[Attribute] {
+    match expression {
+        Expr::Block(e) => &e.attrs,
+        Expr::Unsafe(e) => &e.attrs,
+        Expr::If(e) => &e.attrs,
+        Expr::Match(e) => &e.attrs,
+        Expr::Call(e) => &e.attrs,
+        Expr::MethodCall(e) => &e.attrs,
+        Expr::Return(e) => &e.attrs,
+        Expr::Assign(e) => &e.attrs,
+        Expr::Macro(e) => &e.attrs,
+        Expr::ForLoop(e) => &e.attrs,
+        Expr::While(e) => &e.attrs,
+        Expr::Loop(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
 fn gate(attributes: &[Attribute], features: &BTreeSet<String>) -> Gate {
     let mut verdict = Gate::Open;
     for attribute in attributes.iter().filter(|a| a.path().is_ident("cfg")) {
@@ -1226,6 +1313,25 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         self.local_uses.push(block_uses(block));
         visit::visit_block(self, block);
         self.local_uses.pop();
+    }
+
+    // A statement, an arm or an expression under a false `cfg` is erased too.
+    fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
+        let attributes = match statement {
+            syn::Stmt::Local(local) => &local.attrs[..],
+            syn::Stmt::Macro(call) => &call.attrs[..],
+            syn::Stmt::Expr(expression, _) => attributes_of(expression),
+            syn::Stmt::Item(_) => &[],
+        };
+        if gate(attributes, self.features) != Gate::Erased {
+            visit::visit_stmt(self, statement);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if gate(&arm.attrs, self.features) != Gate::Erased {
+            visit::visit_arm(self, arm);
+        }
     }
 
     fn visit_expr_unsafe(&mut self, block: &'ast syn::ExprUnsafe) {

@@ -1,0 +1,243 @@
+//! Runs Cargo on a copy of a crate, and edits its manifest.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+use toml_edit::DocumentMut;
+
+pub struct Cargo {
+    pub dir: PathBuf,
+    pub features: Vec<String>,
+    pub default_features: bool,
+    /// A target folder to share between crates, so that dependencies build once.
+    pub target: Option<PathBuf>,
+}
+
+/// What a build script told Cargo.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScriptOutput {
+    pub cfgs: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub links: Vec<String>,
+    pub out_dir: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct TestRun {
+    pub ok: bool,
+    pub passed: usize,
+    pub failed: Vec<String>,
+}
+
+impl Cargo {
+    pub fn command(&self, verb: &str) -> Command {
+        let mut command = Command::new("cargo");
+        command.arg(verb).current_dir(&self.dir);
+        if let Some(target) = &self.target {
+            command.env("CARGO_TARGET_DIR", target);
+        }
+        if !self.default_features {
+            command.arg("--no-default-features");
+        }
+        if !self.features.is_empty() {
+            command.arg("--features").arg(self.features.join(","));
+        }
+        command
+    }
+
+    /// What Cargo printed, if the crate doesn't compile.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        match self.command("check").arg("--quiet").output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+            Err(error) => Err(format!("can't run cargo: {error}")),
+        }
+    }
+
+    pub fn test(&self) -> TestRun {
+        let Ok(output) = self.command("test").arg("--no-fail-fast").output() else {
+            return TestRun::default();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        TestRun {
+            ok: output.status.success(),
+            passed: count_passed(&text),
+            failed: text
+                .lines()
+                .filter_map(|line| {
+                    Some(
+                        line.strip_prefix("test ")?
+                            .strip_suffix(" ... FAILED")?
+                            .to_owned(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Cargo's JSON messages about this package alone.
+    fn messages(&self) -> Result<Vec<Value>> {
+        let here = fs::canonicalize(&self.dir)?;
+        let marker = format!("path+file://{}#", here.display());
+        let output = self
+            .command("check")
+            .arg("--message-format=json")
+            .output()
+            .context("can't run cargo")?;
+        Ok(lines_of_json(&output)
+            .into_iter()
+            .filter(|message| {
+                message["package_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&marker))
+            })
+            .collect())
+    }
+
+    pub fn script_output(&self) -> Result<Option<ScriptOutput>> {
+        let strings = |value: &Value| -> Vec<String> {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        Ok(self
+            .messages()?
+            .iter()
+            .find(|message| message["reason"] == "build-script-executed")
+            .map(|message| ScriptOutput {
+                cfgs: strings(&message["cfgs"]),
+                env: message["env"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pair| {
+                        Some((pair[0].as_str()?.to_owned(), pair[1].as_str()?.to_owned()))
+                    })
+                    .collect(),
+                links: strings(&message["linked_libs"]),
+                out_dir: message["out_dir"].as_str().unwrap_or_default().into(),
+            }))
+    }
+
+    /// Where rustc would delete an unused import: file, byte range and replacement.
+    pub fn unused_imports(&self) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
+        let mut found = Vec::new();
+        for message in self.messages()? {
+            let message = &message["message"];
+            if message["code"]["code"] != "unused_imports" {
+                continue;
+            }
+            for child in message["children"].as_array().into_iter().flatten() {
+                for span in child["spans"].as_array().into_iter().flatten() {
+                    let (Some(file), Some(start), Some(end), Some(text)) = (
+                        span["file_name"].as_str(),
+                        span["byte_start"].as_u64(),
+                        span["byte_end"].as_u64(),
+                        span["suggested_replacement"].as_str(),
+                    ) else {
+                        continue;
+                    };
+                    let entry = (
+                        self.dir.join(file),
+                        start as usize..end as usize,
+                        text.to_owned(),
+                    );
+                    if !found.contains(&entry) {
+                        found.push(entry);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// `cargo metadata`, as a build for Rattle's one target sees it.
+    pub fn metadata(&self) -> Result<Value> {
+        let output = self
+            .command("metadata")
+            .args([
+                "--format-version=1",
+                "--filter-platform=x86_64-unknown-linux-gnu",
+            ])
+            .output()
+            .context("can't run cargo")?;
+        if !output.status.success() {
+            bail!(
+                "cargo metadata failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    /// Edits `Cargo.toml` in place, and returns its old text.
+    pub fn edit_manifest(&self, edit: impl FnOnce(&mut DocumentMut)) -> Result<String> {
+        let path = self.dir.join("Cargo.toml");
+        let old = fs::read_to_string(&path)?;
+        let mut document: DocumentMut = old.parse()?;
+        edit(&mut document);
+        fs::write(&path, document.to_string())?;
+        Ok(old)
+    }
+
+    pub fn restore_manifest(&self, text: &str) -> Result<()> {
+        Ok(fs::write(self.dir.join("Cargo.toml"), text)?)
+    }
+}
+
+fn lines_of_json(output: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn count_passed(text: &str) -> usize {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("test result: ")?.split_once(". "))
+        .filter_map(|(_, rest)| rest.split(' ').next()?.parse::<usize>().ok())
+        .sum()
+}
+
+/// Files that a step changes, so that the step can be undone as a whole.
+#[derive(Default)]
+pub struct Undo {
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Undo {
+    pub fn write(&mut self, path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+        self.remember(path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(fs::write(path, contents)?)
+    }
+
+    pub fn remove(&mut self, path: &Path) -> Result<()> {
+        self.remember(path);
+        Ok(fs::remove_file(path)?)
+    }
+
+    pub fn remember(&mut self, path: &Path) {
+        self.files.push((path.to_owned(), fs::read(path).ok()));
+    }
+
+    pub fn undo(self) -> Result<()> {
+        for (path, old) in self.files.into_iter().rev() {
+            match old {
+                Some(bytes) => fs::write(&path, bytes)?,
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+}

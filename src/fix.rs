@@ -4,22 +4,27 @@
 //! `cfg` for Rattle in the result. Cargo is the referee: an edit that breaks
 //! `cargo check` is dropped, and the tests are compared before and after.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
+use toml_edit::{DocumentMut, TableLike};
 use walkdir::WalkDir;
 
+use crate::bold;
+use crate::cargo::{Cargo, Undo};
+use crate::expand::expand;
 use crate::finding::Severity;
 use crate::manifest::Manifest;
+use crate::pin::{go_portable, pin, replace, Pinned};
 use crate::rules::{block_uses, is_text_or_slice, self_associated_result, uses_of, FINAL_METHODS};
 use crate::scan::{relative, scan_crate_with, source_files, Scan};
+use crate::tree;
 
 /// A file larger than this is not written out as an array.
 const MAX_INCLUDED_BYTES: usize = 64 * 1024;
@@ -30,6 +35,10 @@ pub struct Options {
     pub features: Vec<String>,
     pub default_features: bool,
     pub test: bool,
+    /// Also make edits that take something away: see `bold.rs`.
+    pub bold: bool,
+    /// A target folder to share between crates.
+    pub target: Option<PathBuf>,
 }
 
 /// One replacement in one file.
@@ -72,6 +81,11 @@ pub struct Report {
     pub kept: Vec<(String, Edit)>,
     pub dropped: Vec<(String, Edit)>,
     pub moved_root: Option<String>,
+    pub script: Pinned,
+    /// How many conditions now choose portable code instead of x86's own.
+    pub portable: usize,
+    /// Dependencies that were only there for their macros.
+    pub removed_macros: Vec<String>,
     pub tests: Tests,
 }
 
@@ -88,6 +102,29 @@ impl Report {
         );
         if let Some(root) = &self.moved_root {
             let _ = writeln!(out, "  fixed   M010 {root}  moved into src/");
+        }
+        match &self.script {
+            Pinned::NoScript => {}
+            Pinned::Done { cfgs, env, files } => {
+                let _ = writeln!(out, "  fixed   M001 build script replaced by what it said here: {cfgs} cfg(s), {env} env value(s), {files} generated file(s)");
+            }
+            Pinned::Kept(why) => {
+                let _ = writeln!(out, "  kept    M001 build script: {why}");
+            }
+        }
+        if self.portable > 0 {
+            let _ = writeln!(
+                out,
+                "  fixed   S005 {} condition(s) now choose the crate's portable code",
+                self.portable
+            );
+        }
+        if !self.removed_macros.is_empty() {
+            let _ = writeln!(
+                out,
+                "  fixed   M003 no longer needs the macros of {}",
+                self.removed_macros.join(", ")
+            );
         }
         for (title, edits) in [("fixed  ", &self.kept), ("dropped", &self.dropped)] {
             for (file, edit) in edits {
@@ -136,69 +173,66 @@ impl Report {
     }
 }
 
+/// How many times to look again, since what an edit writes may need one itself.
+const ROUNDS: usize = 3;
+
 pub fn fix(options: &Options) -> Result<Report> {
     let original = Manifest::load(&options.path)?;
-    let before = scan_crate_with(&original, &options.features, options.default_features)?;
+    let scan = |manifest: &Manifest| {
+        scan_crate_with(manifest, &options.features, options.default_features)
+    };
+    let before = scan(&original)?;
 
     let out = &options.out;
     if out.exists() && fs::read_dir(out)?.next().is_some() {
         bail!("{} is not empty. Choose a new folder.", out.display());
     }
     copy_crate(&options.path, out)?;
-    let cargo = Cargo { dir: out, options };
+    let cargo = Cargo {
+        dir: out.clone(),
+        features: options.features.clone(),
+        default_features: options.default_features,
+        target: options.target.clone(),
+    };
     if let Err(error) = cargo.check() {
         bail!("the crate doesn't pass `cargo check` before any edit, so no fix can be judged:\n{error}");
     }
-    let tests_before = if options.test {
-        Some(cargo.test())
-    } else {
-        None
-    };
+    let tests_before = options.test.then(|| cargo.test());
 
     let moved_root = move_root(out, &original, &cargo)?;
-    let manifest = Manifest::load(out)?;
-    let scan = scan_crate_with(&manifest, &options.features, options.default_features)?;
+    let script = pin(&cargo, original.build_script)?;
 
-    let mut planned: Vec<(PathBuf, String, Edit)> = Vec::new();
-    for path in source_files(out) {
-        let source = fs::read_to_string(&path)?;
-        let name = relative(out, &path);
-        for edit in edits(&source, path.parent().unwrap_or(out)) {
-            // The scan knows which code Rattle erases, so it has the last word.
-            let wanted = scan.findings.iter().any(|finding| {
-                finding.severity == Severity::Blocker
-                    && finding.rule == edit.rule
-                    && finding.file == name
-                    && finding.line == edit.line
-            });
-            if wanted {
-                planned.push((path.clone(), name.clone(), edit));
-            }
+    let mut kept: Vec<(String, Edit)> = Vec::new();
+    let mut dropped: Vec<(String, Edit)> = Vec::new();
+    for _ in 0..ROUNDS {
+        let manifest = Manifest::load(out)?;
+        let scan = scan(&manifest)?;
+        let planned = plan(&cargo, &manifest, &scan, options, &dropped)?;
+        if planned.is_empty() {
+            break;
+        }
+        let expanded = planned.iter().any(|(_, _, edit)| edit.rule == "S007");
+        let (new, bad) = try_edits(&cargo, planned)?;
+        let progress = !new.is_empty();
+        kept.extend(new);
+        dropped.extend(bad);
+        if expanded {
+            drop_unused_imports(&cargo)?;
+        }
+        if !progress {
+            break;
         }
     }
 
-    let sources: BTreeMap<PathBuf, String> = planned
-        .iter()
-        .map(|(path, _, _)| Ok((path.clone(), fs::read_to_string(path)?)))
-        .collect::<Result<_>>()?;
-    let mut keep = vec![true; planned.len()];
-    write_edits(&sources, &planned, &keep)?;
-    if !planned.is_empty() && cargo.check().is_err() {
-        // Something in there is wrong. Add the edits one at a time.
-        keep.fill(false);
-        for index in 0..planned.len() {
-            keep[index] = true;
-            write_edits(&sources, &planned, &keep)?;
-            keep[index] = cargo.check().is_ok();
-            if let (false, Some(other)) = (keep[index], planned[index].2.otherwise.take()) {
-                planned[index].2.what.push_str(&format!(", as `{other}`"));
-                planned[index].2.text = other;
-                keep[index] = true;
-                write_edits(&sources, &planned, &keep)?;
-                keep[index] = cargo.check().is_ok();
-            }
+    let portable = choose_portable(&cargo, &scan)?;
+    if options.bold {
+        let manifest = Manifest::load(out)?;
+        let planned = bold::edits(&cargo, &scan(&manifest)?)?;
+        if !planned.is_empty() {
+            let (new, bad) = try_edits(&cargo, planned)?;
+            kept.extend(new);
+            dropped.extend(bad);
         }
-        write_edits(&sources, &planned, &keep)?;
     }
 
     let tests = match tests_before {
@@ -217,9 +251,135 @@ pub fn fix(options: &Options) -> Result<Report> {
             }
         }
     };
+    // Last, since a crate that passes a derive on to its users has tests of it.
+    let removed_macros = drop_macro_dependencies(&cargo)?;
 
-    let manifest = Manifest::load(out)?;
-    let after = scan_crate_with(&manifest, &options.features, options.default_features)?;
+    let after = scan(&Manifest::load(out)?)?;
+    Ok(Report {
+        out: out.clone(),
+        before,
+        after,
+        kept,
+        dropped,
+        moved_root,
+        script,
+        portable,
+        removed_macros,
+        tests,
+    })
+}
+
+/// Tries the crate's portable code, if x86's own instructions block it.
+fn choose_portable(cargo: &Cargo, scan: &dyn Fn(&Manifest) -> Result<Scan>) -> Result<usize> {
+    let blocked = || -> Result<usize> {
+        let scan = scan(&Manifest::load(&cargo.dir)?)?;
+        Ok(scan
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Blocker && ["S004", "S005"].contains(&f.rule))
+            .count())
+    };
+    let before = blocked()?;
+    if before == 0 {
+        return Ok(0);
+    }
+    let mut undo = Undo::default();
+    let changed = go_portable(cargo, &mut undo)?;
+    if changed > 0 && cargo.check().is_ok() && blocked()? < before {
+        return Ok(changed);
+    }
+    undo.undo()?;
+    Ok(0)
+}
+
+pub(crate) type Planned = (PathBuf, String, Edit);
+
+fn plan(
+    cargo: &Cargo,
+    manifest: &Manifest,
+    scan: &Scan,
+    options: &Options,
+    dropped: &[(String, Edit)],
+) -> Result<Vec<Planned>> {
+    let out = &cargo.dir;
+    // The scan knows which code Rattle erases, so it has the last word.
+    let wanted = |rule: &str, file: &str, line: usize| {
+        scan.findings.iter().any(|finding| {
+            finding.severity == Severity::Blocker
+                && finding.rule == rule
+                && finding.file == file
+                && finding.line == line
+        })
+    };
+    let files = source_files(out);
+    let mut planned = Vec::new();
+    for path in &files {
+        let source = fs::read_to_string(path)?;
+        let name = relative(out, path);
+        for edit in edits(&source, path.parent().unwrap_or(out)) {
+            if wanted(edit.rule, &name, edit.line) {
+                planned.push((path.clone(), name.clone(), edit));
+            }
+        }
+    }
+    let features: BTreeSet<String> = manifest
+        .enabled_features(&options.features, options.default_features)
+        .into_iter()
+        .collect();
+    let expanded = expand(cargo, &files, &features, |path, line| {
+        wanted("S007", &relative(out, path), line)
+    })?;
+    planned.extend(
+        expanded
+            .into_iter()
+            .map(|(path, edit)| (path.clone(), relative(out, &path), edit)),
+    );
+    // What failed once would fail again.
+    planned.retain(|(_, name, edit)| {
+        !dropped
+            .iter()
+            .any(|(file, old)| file == name && old.rule == edit.rule && old.what == edit.what)
+    });
+    Ok(planned)
+}
+
+/// Applies the edits that Cargo accepts. Returns those, and the others.
+#[allow(clippy::type_complexity)]
+fn try_edits(
+    cargo: &Cargo,
+    mut planned: Vec<Planned>,
+) -> Result<(Vec<(String, Edit)>, Vec<(String, Edit)>)> {
+    let sources: BTreeMap<PathBuf, String> = planned
+        .iter()
+        .map(|(path, _, _)| Ok((path.clone(), fs::read_to_string(path)?)))
+        .collect::<Result<_>>()?;
+    let mut keep = vec![true; planned.len()];
+    write_edits(&sources, &planned, &keep)?;
+    if cargo.check().is_err() {
+        // Something in there is wrong. Add the edits by halves, down to single ones.
+        keep.fill(false);
+        let mut queue = Vec::new();
+        queue.push(0..planned.len());
+        while let Some(range) = queue.pop() {
+            keep[range.clone()].fill(true);
+            write_edits(&sources, &planned, &keep)?;
+            if cargo.check().is_ok() {
+                continue;
+            }
+            keep[range.clone()].fill(false);
+            if range.len() > 1 {
+                let middle = range.start + range.len() / 2;
+                queue.push(middle..range.end);
+                queue.push(range.start..middle);
+            } else if let Some(other) = planned[range.start].2.otherwise.take() {
+                let edit = &mut planned[range.start].2;
+                edit.what.push_str(&format!(", as `{other}`"));
+                edit.text = other;
+                queue.push(range);
+            }
+        }
+        write_edits(&sources, &planned, &keep)?;
+    }
     let (mut kept, mut dropped) = (Vec::new(), Vec::new());
     for ((_, name, edit), keep) in planned.into_iter().zip(keep) {
         if keep {
@@ -228,15 +388,159 @@ pub fn fix(options: &Options) -> Result<Report> {
             dropped.push((name, edit));
         }
     }
-    Ok(Report {
-        out: out.clone(),
-        before,
-        after,
-        kept,
-        dropped,
-        moved_root,
-        tests,
-    })
+    Ok((kept, dropped))
+}
+
+/// A derive's import has no use once the derive is written out.
+fn drop_unused_imports(cargo: &Cargo) -> Result<()> {
+    let mut by_file: BTreeMap<PathBuf, Vec<(Range<usize>, String)>> = BTreeMap::new();
+    for (path, range, text) in cargo.unused_imports()? {
+        if path.starts_with(cargo.dir.join("src")) {
+            by_file.entry(path).or_default().push((range, text));
+        }
+    }
+    let mut undo = Undo::default();
+    for (path, edits) in by_file {
+        let source = fs::read_to_string(&path)?;
+        undo.write(&path, replace(&source, edits))?;
+    }
+    if cargo.check().is_err() {
+        undo.undo()?;
+    }
+    Ok(())
+}
+
+/// Removes dependencies on procedural-macro crates that nothing needs any more,
+/// and the `derive` feature of the others.
+fn drop_macro_dependencies(cargo: &Cargo) -> Result<Vec<String>> {
+    let metadata = cargo.metadata()?;
+    let mut removed = Vec::new();
+    for dependency in tree::direct_dependencies(&metadata) {
+        if !dependency.proc_macro {
+            continue;
+        }
+        let mut undo = Undo::default();
+        undo.remember(&cargo.dir.join("Cargo.toml"));
+        for path in source_files(&cargo.dir) {
+            let source = fs::read_to_string(&path)?;
+            let edits = imports_of(&source, &dependency.name);
+            if !edits.is_empty() {
+                undo.write(&path, replace(&source, edits))?;
+            }
+        }
+        cargo.edit_manifest(|document| remove_dependency(document, &dependency.name))?;
+        if cargo.check().is_ok() {
+            removed.push(dependency.name);
+        } else {
+            undo.undo()?;
+        }
+    }
+    let old = cargo.edit_manifest(remove_derive_features)?;
+    let new = fs::read_to_string(cargo.dir.join("Cargo.toml"))?;
+    if new != old {
+        if cargo.check().is_ok() {
+            removed.push("a `derive` feature".to_owned());
+        } else {
+            cargo.restore_manifest(&old)?;
+        }
+    }
+    Ok(removed)
+}
+
+fn imports_of(source: &str, name: &str) -> Vec<(Range<usize>, String)> {
+    struct Imports<'a>(&'a str, Vec<(Range<usize>, String)>);
+    impl<'ast> Visit<'ast> for Imports<'_> {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            if matches!(&item.tree, syn::UseTree::Path(path) if path.ident == self.0) {
+                self.1.push((item.span().byte_range(), String::new()));
+            }
+        }
+        fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+            if item.ident == self.0 {
+                self.1.push((item.span().byte_range(), String::new()));
+            }
+        }
+    }
+    let mut imports = Imports(name, Vec::new());
+    if let Ok(file) = syn::parse_file(source) {
+        imports.visit_file(&file);
+    }
+    imports.1
+}
+
+fn dependency_tables(document: &mut DocumentMut, mut each: impl FnMut(&mut dyn TableLike)) {
+    if let Some(table) = document
+        .get_mut("dependencies")
+        .and_then(|t| t.as_table_like_mut())
+    {
+        each(table);
+    }
+    if let Some(targets) = document
+        .get_mut("target")
+        .and_then(|t| t.as_table_like_mut())
+    {
+        for (_, target) in targets.iter_mut() {
+            if let Some(table) = target
+                .as_table_like_mut()
+                .and_then(|t| t.get_mut("dependencies"))
+                .and_then(|t| t.as_table_like_mut())
+            {
+                each(table);
+            }
+        }
+    }
+}
+
+fn retain_features(document: &mut DocumentMut, keep: impl Fn(&str) -> bool) {
+    if let Some(features) = document
+        .get_mut("features")
+        .and_then(|f| f.as_table_like_mut())
+    {
+        for (_, list) in features.iter_mut() {
+            if let Some(list) = list.as_array_mut() {
+                list.retain(|entry| entry.as_str().is_none_or(&keep));
+            }
+        }
+    }
+}
+
+fn remove_dependency(document: &mut DocumentMut, name: &str) {
+    let mut keys = Vec::new();
+    dependency_tables(document, |table| {
+        let found: Vec<String> = table
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .filter(|key| key.replace('-', "_") == name)
+            .collect();
+        for key in found {
+            table.remove(&key);
+            keys.push(key);
+        }
+    });
+    retain_features(document, |entry| {
+        !keys.iter().any(|key| {
+            entry == key
+                || entry.strip_prefix("dep:") == Some(key)
+                || entry
+                    .split_once('/')
+                    .is_some_and(|(of, _)| of.trim_end_matches('?') == key)
+        })
+    });
+}
+
+fn remove_derive_features(document: &mut DocumentMut) {
+    dependency_tables(document, |table| {
+        for (_, spec) in table.iter_mut() {
+            if let Some(features) = spec
+                .as_table_like_mut()
+                .and_then(|t| t.get_mut("features"))
+                .and_then(|f| f.as_array_mut())
+            {
+                features.retain(|feature| feature.as_str() != Some("derive"));
+            }
+        }
+    });
+    retain_features(document, |entry| !entry.ends_with("/derive"));
 }
 
 fn write_edits(
@@ -566,8 +870,16 @@ fn copy_crate(from: &Path, to: &Path) -> Result<()> {
     .ok()
     .and_then(|parent| Some(parent.join(to.file_name()?)));
     let walker = WalkDir::new(from).into_iter().filter_entry(|entry| {
-        let skipped =
-            entry.depth() == 1 && ["target", ".git"].iter().any(|n| entry.file_name() == *n);
+        let skipped = entry.depth() == 1
+            && [
+                "target",
+                ".git",
+                ".cargo",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+            ]
+            .iter()
+            .any(|n| entry.file_name() == *n);
         // The copy may be inside the crate's own folder.
         !skipped && (target.is_none() || fs::canonicalize(entry.path()).ok() != target)
     });
@@ -582,69 +894,4 @@ fn copy_crate(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-struct Cargo<'a> {
-    dir: &'a Path,
-    options: &'a Options,
-}
-
-impl Cargo<'_> {
-    fn command(&self, verb: &str) -> Command {
-        let mut command = Command::new("cargo");
-        command.arg(verb).current_dir(self.dir);
-        if !self.options.default_features {
-            command.arg("--no-default-features");
-        }
-        if !self.options.features.is_empty() {
-            command
-                .arg("--features")
-                .arg(self.options.features.join(","));
-        }
-        command
-    }
-
-    /// What Cargo printed, if the crate doesn't compile.
-    fn check(&self) -> std::result::Result<(), String> {
-        match self.command("check").arg("--quiet").output() {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
-            Err(error) => Err(format!("can't run cargo: {error}")),
-        }
-    }
-
-    fn test(&self) -> TestRun {
-        let Ok(output) = self.command("test").arg("--no-fail-fast").output() else {
-            return TestRun::default();
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        TestRun {
-            ok: output.status.success(),
-            passed: count_passed(&text),
-            failed: text
-                .lines()
-                .filter_map(|line| {
-                    Some(
-                        line.strip_prefix("test ")?
-                            .strip_suffix(" ... FAILED")?
-                            .to_owned(),
-                    )
-                })
-                .collect(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct TestRun {
-    ok: bool,
-    passed: usize,
-    failed: Vec<String>,
-}
-
-fn count_passed(text: &str) -> usize {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("test result: ")?.split_once(". "))
-        .filter_map(|(_, rest)| rest.split(' ').next()?.parse::<usize>().ok())
-        .sum()
 }
