@@ -198,6 +198,7 @@ pub fn tree(options: &Options) -> Result<Report> {
         default_features: options.default_features,
         test: options.test,
         bold: options.bold,
+        careful: false,
         target: Some(target.clone()),
     })?;
     let root = Cargo {
@@ -220,6 +221,7 @@ pub fn tree(options: &Options) -> Result<Report> {
     let mut ports = Vec::new();
     let mut notes = Vec::new();
     let mut patches = Vec::new();
+    let mut touched: BTreeMap<String, fix::Options> = BTreeMap::new();
     while let Some(id) = queue.pop_front() {
         let folder = folders[&id].clone();
         let package = package_of(&metadata, &id).context("cargo metadata lost a package")?;
@@ -246,16 +248,22 @@ pub fn tree(options: &Options) -> Result<Report> {
                 package["name"].as_str().unwrap_or_default().to_owned(),
                 folder.clone(),
             ));
-            fix::fix(&fix::Options {
+            let how = fix::Options {
                 path: source,
                 out: out.join(&folder),
                 features: features.clone(),
                 default_features: false,
                 test: false,
                 bold: options.bold,
+                careful: false,
                 target: Some(target.clone()),
+            };
+            fix::fix(&how).map(|report| {
+                if report.changes_api() {
+                    touched.insert(folder.clone(), how);
+                }
+                (report.before, report.after)
             })
-            .map(|report| (report.before, report.after))
         };
         let (before, after) = match outcome {
             Ok(scans) => scans,
@@ -321,12 +329,7 @@ pub fn tree(options: &Options) -> Result<Report> {
                 port::rule_name(&crate_name)
             ));
         }
-        let left = after
-            .findings
-            .iter()
-            .filter(|f| f.severity == Severity::Blocker && f.rule != "M003")
-            .cloned()
-            .collect();
+        let left = blockers(&after);
         members.push(Member {
             folder: folder.clone(),
             version,
@@ -389,6 +392,59 @@ pub fn tree(options: &Options) -> Result<Report> {
     if lock.is_file() {
         fs::rename(&lock, out.join("Cargo.lock"))?;
     }
+    // Each copy was tried by itself. What one of them lost can be what another needs.
+    for _ in 0..8 {
+        let Some(places) = root.errors()? else {
+            break;
+        };
+        let failing: BTreeSet<String> = places
+            .iter()
+            .filter_map(|(path, _, _)| {
+                let first = path.strip_prefix(&out).ok()?.components().next()?;
+                Some(first.as_os_str().to_str()?.to_owned())
+            })
+            .collect();
+        let mut again: BTreeMap<String, String> = BTreeMap::new();
+        for (folder, _, _, labels, _) in &ports {
+            if !failing.contains(folder) {
+                continue;
+            }
+            let below = labels
+                .iter()
+                .filter_map(|l| Some(l.strip_prefix("//")?.split_once(':')?.0));
+            for name in below.chain([folder.as_str()]) {
+                if touched.contains_key(name) {
+                    again.insert(name.to_owned(), folder.clone());
+                }
+            }
+        }
+        if again.is_empty() {
+            break;
+        }
+        for (name, needs) in again {
+            let Some(mut how) = touched.remove(&name) else {
+                continue;
+            };
+            how.careful = true;
+            how.bold = false;
+            fs::remove_dir_all(&how.out)?;
+            let report = fix::fix(&how)?;
+            let Some((folder, scan, features, labels, is_root)) =
+                ports.iter_mut().find(|port| port.0 == name)
+            else {
+                continue;
+            };
+            *scan = report.after;
+            write_build(&how.out, scan, features, labels, *is_root, options)
+                .with_context(|| format!("can't lay out {folder}"))?;
+            if let Some(member) = members.iter_mut().find(|m| m.folder == name) {
+                member.left = blockers(scan);
+            }
+            notes.push(format!(
+                "`{name}` keeps everything that its users see, since `{needs}` needs it"
+            ));
+        }
+    }
     let together = root.check().and_then(|()| uses_copies(&root, &patches));
     let mut tests = std::mem::replace(&mut fixed.tests, Tests::NotRun);
     if together.is_ok() {
@@ -410,6 +466,14 @@ pub fn tree(options: &Options) -> Result<Report> {
         together,
         tests,
     })
+}
+
+fn blockers(scan: &Scan) -> Vec<Finding> {
+    scan.findings
+        .iter()
+        .filter(|f| f.severity == Severity::Blocker && f.rule != "M003")
+        .cloned()
+        .collect()
 }
 
 /// A build says nothing about the copies unless Cargo took them, so make sure it did.

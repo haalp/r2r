@@ -39,6 +39,8 @@ pub struct Options {
     pub test: bool,
     /// Also make edits that take something away: see `bold.rs`.
     pub bold: bool,
+    /// Leave alone what the crate's users can see, even where that keeps a blocker.
+    pub careful: bool,
     /// A target folder to share between crates.
     pub target: Option<PathBuf>,
 }
@@ -101,6 +103,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// Whether something changed that a user of the crate may need as it was.
+    pub fn changes_api(&self) -> bool {
+        !self.removed_macros.is_empty()
+            || self.steps.iter().any(|step| step.starts_with("S021"))
+            || self
+                .kept
+                .iter()
+                .any(|(_, edit)| edit.what.contains("REMOVED"))
+    }
+
     pub fn human(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(
@@ -259,7 +271,12 @@ pub fn fix(options: &Options) -> Result<Report> {
     }
 
     let mut steps = steps;
-    steps.extend(steps::constants(&cargo, &scan, options.bold)?);
+    steps.extend(steps::constants(
+        &cargo,
+        &scan,
+        options.bold,
+        options.careful,
+    )?);
     let portable = choose_portable(&cargo, &scan)?;
     if options.bold {
         let manifest = Manifest::load(out)?;
@@ -293,7 +310,11 @@ pub fn fix(options: &Options) -> Result<Report> {
         }
     };
     // Last, since a crate that passes a derive on to its users has tests of it.
-    let removed_macros = drop_macro_dependencies(&cargo)?;
+    let removed_macros = if options.careful {
+        Vec::new()
+    } else {
+        drop_macro_dependencies(&cargo)?
+    };
 
     let after = scan(&Manifest::load(out)?)?;
     Ok(Report {

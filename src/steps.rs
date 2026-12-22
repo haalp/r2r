@@ -165,7 +165,12 @@ fn has_module(tokens: TokenStream) -> bool {
 
 /// Makes a function of each associated constant that is computed from a generic
 /// parameter: its declarations, its definitions, and every use as `..::NAME`.
-pub(crate) fn constants(cargo: &Cargo, scan: &Scanner, bold: bool) -> Result<Vec<String>> {
+pub(crate) fn constants(
+    cargo: &Cargo,
+    scan: &Scanner,
+    bold: bool,
+    careful: bool,
+) -> Result<Vec<String>> {
     let blocked = || -> Result<BTreeSet<String>> {
         Ok(scan(&Manifest::load(&cargo.dir)?)?
             .findings
@@ -185,6 +190,9 @@ pub(crate) fn constants(cargo: &Cargo, scan: &Scanner, bold: bool) -> Result<Vec
             );
         }
         names = left;
+    }
+    if careful {
+        return Ok(done);
     }
     // Making a function of a trait's constant breaks everyone who reads it. An
     // impl for a generic type that has nothing else is the smaller loss.
@@ -443,10 +451,6 @@ fn constants_in(tokens: TokenStream, names: &BTreeSet<String>, constant: bool, e
                         _ => index - 1,
                     };
                     let start = at(first).start;
-                    edits.push((
-                        start..start,
-                        "#[allow(non_snake_case)] #[inline(always)] ".to_owned(),
-                    ));
                     edits.push((at(index + 1), "() ->".to_owned()));
                     let mut opened = false;
                     for later in index + 2..trees.len() {
@@ -460,6 +464,9 @@ fn constants_in(tokens: TokenStream, names: &BTreeSet<String>, constant: bool, e
                             break;
                         }
                     }
+                    // A function with no body can't be inlined.
+                    let inline = if opened { "#[inline(always)] " } else { "" };
+                    edits.push((start..start, format!("#[allow(non_snake_case)] {inline}")));
                 } else if is_punct(before, ':')
                     && index >= 2
                     && is_punct(trees.get(index - 2), ':')

@@ -172,6 +172,7 @@ fn run() -> Result<ExitCode> {
                 default_features: !no_default_features,
                 test: !no_test,
                 bold,
+                careful: false,
                 target: None,
             })?;
             print!("{}", report.human());

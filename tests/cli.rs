@@ -607,6 +607,7 @@ fn fix_writes_a_copy_and_leaves_the_crate_alone() {
         features: Vec::new(),
         default_features: true,
         test: true,
+        careful: false,
         bold: false,
         target: None,
     })
