@@ -61,6 +61,11 @@ pub enum Tests {
     /// They didn't pass before any edit, so they can't judge one.
     FailedBefore,
     Same(usize),
+    /// All that are left pass. The others went with code that was taken out, as SIMD is.
+    Fewer {
+        before: usize,
+        after: usize,
+    },
     Changed {
         before: usize,
         after: usize,
@@ -154,6 +159,11 @@ impl Report {
                 "Tests: they don't pass in the original here, so they say nothing about the fixes."
             ),
             Tests::Same(count) => writeln!(out, "Tests: {count} passed, before and after."),
+            Tests::Fewer { before, after } => writeln!(
+                out,
+                "Tests: all {after} that are left pass. {} went with the code that was taken out.",
+                before - after
+            ),
             Tests::Changed {
                 before,
                 after,
@@ -165,6 +175,12 @@ impl Report {
                 );
                 for name in failed {
                     let _ = writeln!(out, "  {name}");
+                }
+                if failed.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "  (none failed by name, so some tests no longer compile; they may use what was removed)"
+                    );
                 }
                 Ok(())
             }
@@ -181,7 +197,7 @@ pub fn fix(options: &Options) -> Result<Report> {
     let scan = |manifest: &Manifest| {
         scan_crate_with(manifest, &options.features, options.default_features)
     };
-    let before = scan(&original)?;
+    let mut before = scan(&original)?;
 
     let out = &options.out;
     if out.exists() && fs::read_dir(out)?.next().is_some() {
@@ -197,6 +213,13 @@ pub fn fix(options: &Options) -> Result<Report> {
     if let Err(error) = cargo.check() {
         bail!("the crate doesn't pass `cargo check` before any edit, so no fix can be judged:\n{error}");
     }
+    before.only_in(out, &cargo.compiled_files()?);
+    // Each later scan is of the copy as it is then, and only of what the build reads.
+    let scan = |manifest: &Manifest| -> Result<Scan> {
+        let mut found = scan(manifest)?;
+        found.only_in(out, &cargo.compiled_files()?);
+        Ok(found)
+    };
     let tests_before = options.test.then(|| cargo.test());
 
     let moved_root = move_root(out, &original, &cargo)?;
@@ -242,6 +265,11 @@ pub fn fix(options: &Options) -> Result<Report> {
             let after = cargo.test();
             if after.ok && after.passed == before.passed {
                 Tests::Same(before.passed)
+            } else if after.ok && after.passed > 0 && after.passed < before.passed {
+                Tests::Fewer {
+                    before: before.passed,
+                    after: after.passed,
+                }
             } else {
                 Tests::Changed {
                     before: before.passed,
@@ -666,6 +694,123 @@ fn slice_cast(expression: &syn::Expr) -> Option<(&syn::Expr, &syn::TypePtr, &syn
     Some((inner, pointer, &slice.elem))
 }
 
+/// The places where a method is called by one of some names.
+struct Calls<'a> {
+    names: &'a [&'a str],
+    /// Whether only calls on `self` count.
+    on_self: bool,
+    found: Vec<Range<usize>>,
+}
+
+impl<'ast> Visit<'ast> for Calls<'_> {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        let on_self =
+            matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"));
+        if (on_self || !self.on_self) && self.names.iter().any(|name| call.method == *name) {
+            self.found.push(call.method.span().byte_range());
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
+impl Fixer<'_> {
+    /// If another method of the impl calls a `final` one, as a `clone` may call
+    /// `clone_from`, deleting it could make the two call each other for ever.
+    /// So all of them move to an impl of the type itself, and the calls follow.
+    fn move_finals(&mut self, block: &syn::ItemImpl, name: &str, finals: &[&str]) -> bool {
+        let functions = || {
+            block.items.iter().filter_map(|item| match item {
+                syn::ImplItem::Fn(function) => Some(function),
+                _ => None,
+            })
+        };
+        let is_final = |f: &syn::ImplItemFn| finals.iter().any(|name| f.sig.ident == *name);
+        let written: Vec<String> = functions()
+            .filter(|f| is_final(f))
+            .map(|f| f.sig.ident.to_string())
+            .collect();
+        let names: Vec<&str> = written.iter().map(String::as_str).collect();
+        // The body of a final method often calls the same method of a field, which stays.
+        let mut found = Vec::new();
+        let mut called = false;
+        for function in functions() {
+            let mut calls = Calls {
+                names: &names,
+                on_self: is_final(function),
+                found: Vec::new(),
+            };
+            calls.visit_impl_item_fn(function);
+            called |= !is_final(function) && !calls.found.is_empty();
+            found.extend(calls.found);
+        }
+        if !called {
+            return false;
+        }
+        let Some(first) = functions().find(|f| is_final(f)) else {
+            return false;
+        };
+
+        let whole = block.span().byte_range();
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let rename = |range: &Range<usize>| {
+            (
+                range.clone(),
+                format!("r2r_{}", &self.source[range.clone()]),
+            )
+        };
+        let mut inherent = String::new();
+        for function in functions() {
+            let range = function.span().byte_range();
+            let inside = found.iter().filter(|c| range.contains(&c.start));
+            if is_final(function) {
+                let mut renames: Vec<_> = inside
+                    .map(rename)
+                    .chain([rename(&function.sig.ident.span().byte_range())])
+                    .collect();
+                for (place, _) in &mut renames {
+                    *place = place.start - range.start..place.end - range.start;
+                }
+                inherent.push_str("    ");
+                inherent.push_str(&replace(&self.source[range.clone()], renames));
+                inherent.push('\n');
+                edits.push((self.whole_lines(range), String::new()));
+            } else {
+                edits.extend(inside.map(rename));
+            }
+        }
+        for (place, _) in &mut edits {
+            *place = place.start - whole.start..place.end - whole.start;
+        }
+        let generics = if block.generics.params.is_empty() {
+            String::new()
+        } else {
+            self.source[block.generics.span().byte_range()].to_owned()
+        };
+        let bounds = block
+            .generics
+            .where_clause
+            .as_ref()
+            .map_or("", |clause| &self.source[clause.span().byte_range()]);
+        let text = format!(
+            "{}\n\nimpl{generics} {} {bounds} {{\n{inherent}}}",
+            replace(&self.source[whole.clone()], edits),
+            self.text(&*block.self_ty),
+        );
+        let line = first.sig.span().start().line;
+        self.push(
+            "S014",
+            line,
+            whole,
+            text,
+            format!(
+                "moved `{name}::{}` to a method of the type",
+                written.join("`, `")
+            ),
+        );
+        true
+    }
+}
+
 impl<'ast> Visit<'ast> for Fixer<'_> {
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         if let Some((_, path, _)) = &block.trait_ {
@@ -678,12 +823,13 @@ impl<'ast> Visit<'ast> for Fixer<'_> {
                 .iter()
                 .find(|(of, _)| *of == name)
                 .map_or(&[][..], |(_, methods)| *methods);
+            let moved = self.move_finals(block, &name, finals);
             for item in &block.items {
                 let syn::ImplItem::Fn(function) = item else {
                     continue;
                 };
                 let method = function.sig.ident.to_string();
-                if finals.contains(&method.as_str()) {
+                if !moved && finals.contains(&method.as_str()) {
                     let line = function.sig.span().start().line;
                     let range = self.whole_lines(function.span().byte_range());
                     self.push(

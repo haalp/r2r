@@ -622,3 +622,15 @@ fn a_statement_under_a_false_cfg_is_not_scanned() {
 fn a_written_fold_is_a_blocker_and_a_written_nth_is_not() {
     assert_eq!(blockers("impl Iterator for I {\n fn next(&mut self) -> Option<u8> { None }\n fn nth(&mut self, _: usize) -> Option<u8> { None }\n fn fold<B, F>(self, b: B, _: F) -> B { b }\n}"), [("S014", 4)]);
 }
+
+#[test]
+fn a_final_method_that_another_one_calls_is_moved() {
+    let source = "impl<K: Clone> Clone for S<K> {\n    fn clone(&self) -> Self {\n        let mut new = S::new();\n        new.clone_from(self);\n        new\n    }\n    fn clone_from(&mut self, other: &Self) { self.0 = other.0.clone(); }\n}\n";
+    let after = fixed(source);
+    assert!(after.contains("new.r2r_clone_from(self);"), "{after}");
+    assert!(
+        after.contains("impl<K: Clone> S<K>  {\n    fn r2r_clone_from(&mut self, other: &Self)"),
+        "{after}"
+    );
+    assert_eq!(blockers(&after), []);
+}

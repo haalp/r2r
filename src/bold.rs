@@ -5,6 +5,7 @@
 //!
 //! - an impl of a trait for `Path`, `OsStr`, `CStr` or a `dyn` is deleted;
 //! - so is one of `PartialEq` or `PartialOrd` for or with `str` or a slice;
+//! - `repr(packed)` is dropped, which only costs memory, unless it is `C` or has a number;
 //! - a union becomes a struct with an option for each field. Reading a field
 //!   other than the one that was written then panics, so a union that is used
 //!   to reinterpret bytes is left alone.
@@ -37,7 +38,8 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
                 .collect()
         };
         let (impls, unions) = (lines(&["S016", "S019"]), lines(&["S002"]));
-        if impls.is_empty() && unions.is_empty() {
+        let packed = lines(&["S003"]);
+        if impls.is_empty() && unions.is_empty() && packed.is_empty() {
             continue;
         }
         let source = fs::read_to_string(&path)?;
@@ -47,6 +49,7 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
         let mut finder = Impls {
             source: &source,
             lines: &impls,
+            packed: &packed,
             edits: Vec::new(),
         };
         finder.visit_file(&file);
@@ -63,6 +66,7 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
                     let mut finder = Impls {
                         source,
                         lines: &[],
+                        packed: &[],
                         edits: Vec::new(),
                     };
                     finder.visit_file(&file);
@@ -85,10 +89,31 @@ pub(crate) fn edits(cargo: &Cargo, scan: &Scan) -> Result<Vec<Planned>> {
 struct Impls<'a> {
     source: &'a str,
     lines: &'a [usize],
+    packed: &'a [usize],
     edits: Vec<Edit>,
 }
 
 impl<'ast> Visit<'ast> for Impls<'_> {
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        for attribute in &item.attrs {
+            let line = attribute.span().start().line;
+            let plain = attribute.path().is_ident("repr")
+                && attribute
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|word| word == "packed");
+            if plain && self.packed.contains(&line) {
+                self.edits.push(Edit {
+                    rule: "S003",
+                    line,
+                    range: attribute.span().byte_range(),
+                    text: String::new(),
+                    otherwise: None,
+                    what: format!("dropped `repr(packed)` of `{}`", item.ident),
+                });
+            }
+        }
+    }
+
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         let Some((_, path, _)) = &block.trait_ else {
             return;

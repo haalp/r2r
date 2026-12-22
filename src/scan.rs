@@ -149,6 +149,21 @@ pub fn scan_crate_with(manifest: &Manifest, requested: &[String], default: bool)
     })
 }
 
+impl Scan {
+    /// Forgets findings in source files that the build for Rattle's target doesn't read.
+    pub fn only_in(&mut self, dir: &Path, compiled: &[PathBuf]) {
+        let read: BTreeSet<String> = compiled.iter().map(|path| relative(dir, path)).collect();
+        if read.is_empty() {
+            return;
+        }
+        self.findings
+            .retain(|f| !f.file.starts_with("src/") || read.contains(&f.file));
+        self.blockers = count(&self.findings, Severity::Blocker);
+        self.reviews = count(&self.findings, Severity::Review);
+        self.ready = self.blockers == 0;
+    }
+}
+
 /// The folder that holds the files of a file's child modules, with a trailing slash.
 fn module_folder(file: &str) -> String {
     let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));

@@ -121,6 +121,9 @@ impl Report {
             Tests::NotRun => writeln!(out, "Tests: not run."),
             Tests::FailedBefore => writeln!(out, "Tests: they don't pass in the original here."),
             Tests::Same(count) => writeln!(out, "Tests: {count} passed, before and after."),
+            Tests::Fewer { before, after } => {
+                writeln!(out, "Tests: all {after} that are left pass, of {before}.")
+            }
             Tests::Changed { before, after, .. } => {
                 writeln!(out, "Tests: {before} passed before, and {after} now.")
             }
@@ -368,7 +371,7 @@ pub fn tree(options: &Options) -> Result<Report> {
     let together = root.check();
     let mut tests = std::mem::replace(&mut fixed.tests, Tests::NotRun);
     if together.is_ok() {
-        if let Tests::Same(before) = tests {
+        if let Tests::Same(before) | Tests::Fewer { after: before, .. } = tests {
             let after = root.test();
             if !(after.ok && after.passed == before) {
                 tests = Tests::Changed {

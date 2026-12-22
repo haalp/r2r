@@ -190,6 +190,19 @@ impl Pinner<'_> {
         while index < trees.len() {
             if let TokenTree::Ident(ident) = &trees[index] {
                 let name = ident.to_string();
+                // A macro may take a condition as plain tokens, and put it in a `cfg` itself.
+                if self.portable && is_punct(trees.get(index + 1), '=') {
+                    if let Some(value) = string(trees.get(index + 2)) {
+                        if is_x86_only(&format!("{name}=\"{value}\"")) {
+                            let end = trees[index + 2].span().byte_range().end;
+                            self.edits
+                                .push((ident.span().byte_range().start..end, "any()".to_owned()));
+                            self.count.0 += 1;
+                            index += 3;
+                            continue;
+                        }
+                    }
+                }
                 let bang = is_punct(trees.get(index + 1), '!');
                 let group = match trees.get(index + 1 + usize::from(bang)) {
                     Some(TokenTree::Group(group)) if group.delimiter() != Delimiter::None => {

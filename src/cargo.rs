@@ -125,6 +125,37 @@ impl Cargo {
             }))
     }
 
+    /// The files that rustc reads to build the crate for this target, from its
+    /// dep-info. A module that a `cfg_if!` leaves out is not among them.
+    pub fn compiled_files(&self) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for message in self.messages()? {
+            if message["reason"] != "compiler-artifact"
+                || message["target"]["kind"][0] == "custom-build"
+            {
+                continue;
+            }
+            for artifact in message["filenames"].as_array().into_iter().flatten() {
+                let artifact = Path::new(artifact.as_str().unwrap_or_default());
+                let Some(stem) = artifact.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let info = artifact
+                    .with_file_name(format!("{}.d", stem.strip_prefix("lib").unwrap_or(stem)));
+                let Ok(text) = fs::read_to_string(info) else {
+                    continue;
+                };
+                // Each file also has a line of its own, `path:`, with no target before it.
+                for line in text.lines() {
+                    if let Some(path) = line.strip_suffix(':') {
+                        files.push(self.dir.join(path.replace("\\ ", " ")));
+                    }
+                }
+            }
+        }
+        Ok(files)
+    }
+
     /// Where rustc would delete an unused import: file, byte range and replacement.
     pub fn unused_imports(&self) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
         let mut found = Vec::new();

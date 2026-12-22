@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use toml::Value;
 
 use crate::finding::{Finding, Severity};
+use crate::rules::eval_cfg;
 
 /// What a port needs to know from `Cargo.toml`.
 #[derive(Debug, Clone)]
@@ -175,7 +176,12 @@ impl Manifest {
         let mut declared: BTreeMap<String, bool> = BTreeMap::new();
         let mut tables = vec![doc.get("dependencies")];
         if let Some(targets) = doc.get("target").and_then(Value::as_table) {
-            tables.extend(targets.values().map(|target| target.get("dependencies")));
+            tables.extend(
+                targets
+                    .iter()
+                    .filter(|(condition, _)| may_be_linux(condition))
+                    .map(|(_, target)| target.get("dependencies")),
+            );
         }
         for table in tables.into_iter().flatten().filter_map(Value::as_table) {
             for (name, spec) in table {
@@ -298,6 +304,18 @@ impl Manifest {
         on.remove("default");
         on.into_iter().collect()
     }
+}
+
+/// Whether a `[target.'..']` could hold for Rattle's one target.
+fn may_be_linux(condition: &str) -> bool {
+    let Some(inner) = condition
+        .strip_prefix("cfg(")
+        .and_then(|c| c.strip_suffix(')'))
+    else {
+        return condition.starts_with("x86_64-") && condition.contains("linux");
+    };
+    let none = BTreeSet::new();
+    syn::parse_str::<syn::Meta>(inner).map_or(true, |meta| eval_cfg(&meta, &none) != Some(false))
 }
 
 /// The optional dependencies that the default features turn on: by `dep:x`,
