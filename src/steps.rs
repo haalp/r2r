@@ -47,6 +47,62 @@ pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
     Ok(done)
 }
 
+/// `Box<dyn Fn() + Send + UnwindSafe>` can't be called in Rattle, which knows `Send` and
+/// `Sync` there and no other marker. The type then stops being `UnwindSafe` by itself.
+pub(crate) fn drop_unwind_markers(cargo: &Cargo) -> Result<Option<String>> {
+    struct Objects(Edits);
+    impl<'ast> syn::visit::Visit<'ast> for Objects {
+        fn visit_type_trait_object(&mut self, object: &'ast syn::TypeTraitObject) {
+            let last = |bound: &syn::TypeParamBound| match bound {
+                syn::TypeParamBound::Trait(t) => {
+                    t.path.segments.last().map(|s| s.ident.to_string())
+                }
+                _ => None,
+            };
+            let names: Vec<Option<String>> = object.bounds.iter().map(last).collect();
+            let is = |name: &Option<String>, of: &[&str]| {
+                name.as_deref().is_some_and(|name| of.contains(&name))
+            };
+            if is(&names[0], &["Fn", "FnMut", "FnOnce"]) {
+                let bounds: Vec<_> = object.bounds.iter().collect();
+                for i in 1..bounds.len() {
+                    if is(&names[i], &["UnwindSafe", "RefUnwindSafe"]) {
+                        // With the `+` before it.
+                        let start = bounds[i - 1].span().byte_range().end;
+                        let end = bounds[i].span().byte_range().end;
+                        self.0.push((start..end, String::new()));
+                    }
+                }
+            }
+            syn::visit::visit_type_trait_object(self, object);
+        }
+    }
+    let mut undo = Undo::default();
+    let mut count = 0;
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        let mut objects = Objects(Vec::new());
+        syn::visit::Visit::visit_file(&mut objects, &file);
+        if !objects.0.is_empty() {
+            count += objects.0.len();
+            undo.write(&path, replace(&source, objects.0))?;
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    if cargo.check().is_err() {
+        undo.undo()?;
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "S039 REMOVED {count} `UnwindSafe` marker(s) from boxed closures"
+    )))
+}
+
 /// `where I::Item: Sized` says nothing in Rust, and Rattle has no such bound.
 fn drop_sized(cargo: &Cargo) -> Result<bool> {
     struct Bounds(Edits);

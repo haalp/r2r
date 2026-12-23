@@ -276,6 +276,7 @@ pub fn fix(options: &Options) -> Result<Report> {
     let mut steps = steps;
     let mut indexing = steps::Indexing::new();
     if options.bold && !options.careful {
+        steps.extend(steps::drop_unwind_markers(&cargo)?);
         if let Some((said, how)) = steps::write_out_indexing(&cargo)? {
             steps.push(said);
             indexing = how;
