@@ -57,6 +57,41 @@ impl Cargo {
         }
     }
 
+    /// Each `slice[index]` whose index is of a type that can't be one: the file,
+    /// the place of `index`, and its type.
+    pub fn bad_indexes(&self) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
+        let mut found = Vec::new();
+        for message in self.messages()? {
+            let message = &message["message"];
+            let text = message["message"].as_str().unwrap_or_default();
+            let Some((_, by)) = text.split_once("cannot be indexed by `") else {
+                continue;
+            };
+            let by = by.trim_end_matches('`');
+            let by = by.rsplit("::").next().unwrap_or(by).to_owned();
+            for span in message["spans"].as_array().into_iter().flatten() {
+                let (Some(file), Some(start), Some(end), true, true) = (
+                    span["file_name"].as_str(),
+                    span["byte_start"].as_u64(),
+                    span["byte_end"].as_u64(),
+                    span["is_primary"] == true,
+                    span["expansion"].is_null(),
+                ) else {
+                    continue;
+                };
+                let entry = (
+                    self.dir.join(file),
+                    start as usize..end as usize,
+                    by.clone(),
+                );
+                if !found.contains(&entry) {
+                    found.push(entry);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Where rustc's errors are, as file, line and column. One inside a macro
     /// is where the macro is called. `None` if the crate compiles.
     pub fn errors(&self) -> Result<Option<Vec<(PathBuf, usize, usize)>>> {

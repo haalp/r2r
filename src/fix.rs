@@ -104,7 +104,10 @@ impl Report {
     /// Whether something changed that a user of the crate may need as it was.
     pub fn changes_api(&self) -> bool {
         !self.removed_macros.is_empty()
-            || self.steps.iter().any(|step| step.starts_with("S021"))
+            || self
+                .steps
+                .iter()
+                .any(|step| step.starts_with("S021") || step.contains("REMOVED"))
             || self
                 .kept
                 .iter()
@@ -269,6 +272,9 @@ pub fn fix(options: &Options) -> Result<Report> {
     }
 
     let mut steps = steps;
+    if options.bold && !options.careful {
+        steps.extend(steps::write_out_indexing(&cargo)?);
+    }
     steps.extend(steps::constants(
         &cargo,
         &scan,

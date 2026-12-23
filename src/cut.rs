@@ -138,7 +138,9 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
         if folder == "external" || is_compiled(&tree, folder) {
             continue;
         }
-        let repair = if message.contains("a generic bound suggests but doesn't force") {
+        let repair = if message.contains("lacks `const_eval = True`") {
+            turn_on_const_eval(&tree.join(folder))?
+        } else if message.contains("a generic bound suggests but doesn't force") {
             name_the_trait(&cargo, &path, place)?
         } else if message.contains("`char` doesn't implement `TryFrom<u8>`") {
             byte_to_char(&cargo, &path, place)?
@@ -410,6 +412,49 @@ fn cascade(cargo: &Cargo, tree: &Path, places: Vec<At>) -> Result<Option<Cut>> {
     Ok(None)
 }
 
+/// Rattle runs a constant's code only if the crate's rule says so.
+fn turn_on_const_eval(folder: &Path) -> Result<Option<String>> {
+    let path = folder.join("BUILD.bazel");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let what = Some("turned on `const_eval`".to_owned());
+    if text.contains("const_eval = True") {
+        return Ok(what);
+    }
+    let Some(at) = text.rfind("    deps = [") else {
+        return Ok(None);
+    };
+    fs::write(
+        &path,
+        format!("{}    const_eval = True,\n{}", &text[..at], &text[at..]),
+    )?;
+    Ok(what)
+}
+
+/// The type that Rust falls back to, written after each number that has none.
+fn with_suffixes(tokens: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    use proc_macro2::{Group, Literal, TokenTree};
+    tokens
+        .into_iter()
+        .map(|tree| match tree {
+            TokenTree::Group(group) => {
+                TokenTree::Group(Group::new(group.delimiter(), with_suffixes(group.stream())))
+            }
+            TokenTree::Literal(literal) => {
+                let text = literal.to_string();
+                let is_bare = text
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == '_');
+                let suffix = if text.contains('.') { "f64" } else { "i32" };
+                match format!("{text}{suffix}").parse::<Literal>() {
+                    Ok(new) if is_bare => TokenTree::Literal(new),
+                    _ => TokenTree::Literal(literal),
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
 /// `Self::from(..)` in a trait can be a method of any trait above it. Rattle
 /// wants to be told which, and Cargo knows whether a guess is right.
 fn name_the_trait(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<String>> {
@@ -455,11 +500,28 @@ fn name_the_trait(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<Str
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
+    // A number with no type is one more thing that Rattle won't guess.
+    let suffixed = |text: &str| -> String {
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for (at, call) in text.match_indices(&format!("::{name}(")) {
+            let start = at + call.len();
+            let Some(end) = text[start..].find(')').map(|end| start + end) else {
+                continue;
+            };
+            let inside = &text[start..end];
+            if let Ok(literal) = inside.parse::<proc_macro2::Literal>() {
+                let new = with_suffixes(proc_macro2::TokenTree::Literal(literal).into());
+                edits.push((start..end, new.to_string()));
+            }
+        }
+        replace(text, edits)
+    };
     let old = format!("Self::{name}(");
     for above in traits.above {
         let mut undo = Undo::default();
         let body =
             source[traits.body.clone()].replace(&old, &format!("<Self as {above}>::{name}("));
+        let body = suffixed(&body);
         let new = replace(&source, vec![(traits.body.clone(), body)]);
         undo.write(path, new)?;
         if cargo.check().is_ok() {
@@ -598,6 +660,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             _ => {}
         }
         visit::visit_item(self, item);
+    }
+
+    fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
+        // An impl of a trait goes as a whole. Without a method that it writes, the
+        // trait's own would run in its place, and nobody would notice.
+        if block.trait_.is_none() {
+            visit::visit_item_impl(self, block);
+        }
     }
 
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {

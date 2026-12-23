@@ -35,6 +35,9 @@ pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
         done.push("S029 wrote `crate::` where the 2015 edition leaves it out".to_owned());
     }
     done.extend(inline_module_macros(cargo)?);
+    if drop_sized(cargo)? {
+        done.push("S037 dropped `Sized` bounds that every associated type has anyway".to_owned());
+    }
     let direct = take_directly(cargo)?;
     if direct > 0 {
         done.push(format!(
@@ -42,6 +45,197 @@ pub(crate) fn all(cargo: &Cargo) -> Result<Vec<String>> {
         ));
     }
     Ok(done)
+}
+
+/// `where I::Item: Sized` says nothing in Rust, and Rattle has no such bound.
+fn drop_sized(cargo: &Cargo) -> Result<bool> {
+    struct Bounds(Edits);
+    impl<'ast> syn::visit::Visit<'ast> for Bounds {
+        fn visit_where_clause(&mut self, clause: &'ast syn::WhereClause) {
+            for pair in clause.predicates.pairs() {
+                let syn::WherePredicate::Type(bound) = pair.value() else {
+                    continue;
+                };
+                let of_associated = matches!(&bound.bounded_ty,
+                    syn::Type::Path(p) if p.path.segments.len() > 1 || p.qself.is_some());
+                let only_sized = bound.bounds.len() == 1
+                    && matches!(bound.bounds.first(), Some(syn::TypeParamBound::Trait(t))
+                        if t.path.is_ident("Sized") && matches!(t.modifier, syn::TraitBoundModifier::None));
+                if of_associated && only_sized {
+                    let mut range = pair.value().span().byte_range();
+                    if let Some(comma) = pair.punct() {
+                        range.end = comma.span().byte_range().end;
+                    }
+                    self.0.push((range, String::new()));
+                }
+            }
+        }
+    }
+    let mut undo = Undo::default();
+    let mut changed = false;
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(file) = syn::parse_file(&source) else {
+            continue;
+        };
+        let mut bounds = Bounds(Vec::new());
+        syn::visit::Visit::visit_file(&mut bounds, &file);
+        if !bounds.0.is_empty() {
+            undo.write(&path, replace(&source, bounds.0))?;
+            changed = true;
+        }
+    }
+    if changed && cargo.check().is_err() {
+        undo.undo()?;
+        return Ok(false);
+    }
+    Ok(changed)
+}
+
+/// `impl Index<Span> for [u8] { .. &self[index.range()] .. }` is refused. The impl goes,
+/// and each `bytes[span]` becomes `bytes[(span).range()]`, which is what it did.
+/// rustc says where those are. Not for a crate whose users index with its types.
+pub(crate) fn write_out_indexing(cargo: &Cargo) -> Result<Option<String>> {
+    let mut undo = Undo::default();
+    // By the type of the index: the text before and after it. `$name` in a macro stands for any.
+    let mut how: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for path in source_files(&cargo.dir) {
+        let source = fs::read_to_string(&path)?;
+        let Ok(tokens) = source.parse::<TokenStream>() else {
+            continue;
+        };
+        let mut edits = Vec::new();
+        index_impls(tokens, &source, &mut how, &mut edits);
+        if !edits.is_empty() {
+            undo.write(&path, replace(&source, edits))?;
+        }
+    }
+    if how.is_empty() {
+        return Ok(None);
+    }
+    let mut count = 0;
+    for _ in 0..12 {
+        let wrong = cargo.bad_indexes()?;
+        if wrong.is_empty() {
+            break;
+        }
+        let mut by_file: BTreeMap<PathBuf, Edits> = BTreeMap::new();
+        for (path, range, by) in wrong {
+            let any = how.iter().find(|(name, _)| name.starts_with('$'));
+            let Some((before, after)) = how.get(&by).or(any.map(|(_, how)| how)) else {
+                continue;
+            };
+            let edits = by_file.entry(path).or_default();
+            edits.push((range.start..range.start, format!("{before}(")));
+            edits.push((range.end..range.end, format!("){after}")));
+            count += 1;
+        }
+        if by_file.is_empty() {
+            break;
+        }
+        for (path, edits) in by_file {
+            let source = fs::read_to_string(&path)?;
+            undo.write(&path, replace(&source, edits))?;
+        }
+    }
+    if cargo.check().is_ok() {
+        let types: Vec<&str> = how.keys().map(String::as_str).collect();
+        return Ok(Some(format!(
+            "S038 REMOVED the impls that index a slice by `{}`, and wrote out {count} use(s)",
+            types.join("`, `")
+        )));
+    }
+    undo.undo()?;
+    Ok(None)
+}
+
+fn index_impls(
+    tokens: TokenStream,
+    source: &str,
+    how: &mut BTreeMap<String, (String, String)>,
+    edits: &mut Edits,
+) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let is_word =
+        |i: usize, word: &str| matches!(trees.get(i), Some(TokenTree::Ident(w)) if w == word);
+    let place = |i: usize| trees[i].span().byte_range();
+    for (at, tree) in trees.iter().enumerate() {
+        if let TokenTree::Group(group) = tree {
+            index_impls(group.stream(), source, how, edits);
+        }
+        if !is_word(at, "impl") {
+            continue;
+        }
+        let end = (at..trees.len()).find(|i| {
+            matches!(&trees[*i], TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace)
+        });
+        let Some(end) = end else { continue };
+        let Some(on) = (at..end).find(|i| is_word(*i, "for")) else {
+            continue;
+        };
+        let unsized_target = is_word(on + 1, "str")
+            || matches!(&trees[on + 1], TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Bracket);
+        let index = (at..on).find(|i| is_word(*i, "Index") || is_word(*i, "IndexMut"));
+        let (Some(index), true) = (index, unsized_target) else {
+            continue;
+        };
+        if !is_punct(trees.get(index + 1), '<') || on < index + 4 {
+            continue;
+        }
+        let by = source[place(index + 2).start..place(on - 2).end].to_owned();
+        let Some(steps) = index_body(&trees[end]) else {
+            continue;
+        };
+        how.insert(by, steps);
+        // The attributes before it, such as a `cfg`, go as well.
+        let mut first = at;
+        while first >= 2
+            && is_punct(trees.get(first - 2), '#')
+            && matches!(&trees[first - 1], TokenTree::Group(_))
+        {
+            first -= 2;
+        }
+        edits.push((place(first).start..place(end).end, String::new()));
+    }
+}
+
+/// From `{ .. fn index(&self, i: X) -> .. { &self[i.range()] } }`, what is around `i`.
+fn index_body(body: &TokenTree) -> Option<(String, String)> {
+    let TokenTree::Group(body) = body else {
+        return None;
+    };
+    let items: Vec<TokenTree> = body.stream().into_iter().collect();
+    let function = items.iter().rposition(
+        |t| matches!(t, TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace),
+    )?;
+    let arguments = items.iter().rev().find_map(|t| match t {
+        TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Parenthesis => {
+            Some(g.stream().into_iter().collect::<Vec<_>>())
+        }
+        _ => None,
+    })?;
+    let colon = arguments.iter().rposition(|t| is_punct(Some(t), ':'))?;
+    let name = arguments.get(colon.checked_sub(1)?)?.to_string();
+    let TokenTree::Group(inside) = &items[function] else {
+        return None;
+    };
+    let mut index = None;
+    let code: Vec<TokenTree> = inside.stream().into_iter().collect();
+    for pair in code.windows(2) {
+        if let [TokenTree::Ident(word), TokenTree::Group(group)] = pair {
+            if word == "self" && group.delimiter() == proc_macro2::Delimiter::Bracket {
+                index = Some(group.stream().into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+    let index = index?;
+    let at = index.iter().position(|t| t.to_string() == name)?;
+    // Used twice, it would be computed twice.
+    if index.iter().filter(|t| t.to_string() == name).count() != 1 || code.len() > 5 {
+        return None;
+    }
+    let text = |trees: &[TokenTree]| trees.iter().map(ToString::to_string).collect::<String>();
+    Some((text(&index[..at]), text(&index[at + 1..])))
 }
 
 /// `fn f<'a, B: ?Sized + AsRef<[u8]>>(b: &'a B)` to `fn f<'a>(b: &'a [u8])`, where only
