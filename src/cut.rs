@@ -144,6 +144,8 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
             name_the_trait(&cargo, &path, place)?
         } else if message.contains("`char` doesn't implement `TryFrom<u8>`") {
             byte_to_char(&cargo, &path, place)?
+        } else if message.contains("found `&ArcStr`") || message.contains("found `&ArcSlice<") {
+            deref_first(&cargo, &path, place)?
         } else {
             None
         };
@@ -588,6 +590,39 @@ fn byte_to_char(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<Strin
         ));
     }
     undo.undo()?;
+    Ok(None)
+}
+
+/// `&text` to `&*text`, where rustc goes from `&Arc<str>` to `&str` by itself.
+fn deref_first(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<String>> {
+    struct References(Place, Option<Range<usize>>);
+    impl<'ast> Visit<'ast> for References {
+        fn visit_expr_reference(&mut self, reference: &'ast syn::ExprReference) {
+            let start = reference.span().start();
+            if (start.line, start.column + 1) == self.0 {
+                self.1 = Some(reference.expr.span().byte_range());
+            }
+            visit::visit_expr_reference(self, reference);
+        }
+    }
+    let source = fs::read_to_string(path)?;
+    let Ok(file) = syn::parse_file(&source) else {
+        return Ok(None);
+    };
+    let mut references = References(place, None);
+    references.visit_file(&file);
+    let Some(inner) = references.1 else {
+        return Ok(None);
+    };
+    for stars in ["*", "**"] {
+        let mut undo = Undo::default();
+        let edit = (inner.start..inner.start, stars.to_owned());
+        undo.write(path, replace(&source, vec![edit]))?;
+        if cargo.check().is_ok() {
+            return Ok(Some(format!("wrote the deref of an `Arc` as `&{stars}`")));
+        }
+        undo.undo()?;
+    }
     Ok(None)
 }
 
