@@ -98,6 +98,8 @@ pub struct Report {
     /// Dependencies that were only there for their macros.
     pub removed_macros: Vec<String>,
     pub tests: Tests,
+    /// How the crate's users have to index a slice by its types now.
+    pub(crate) indexing: steps::Indexing,
 }
 
 impl Report {
@@ -272,8 +274,12 @@ pub fn fix(options: &Options) -> Result<Report> {
     }
 
     let mut steps = steps;
+    let mut indexing = steps::Indexing::new();
     if options.bold && !options.careful {
-        steps.extend(steps::write_out_indexing(&cargo)?);
+        if let Some((said, how)) = steps::write_out_indexing(&cargo)? {
+            steps.push(said);
+            indexing = how;
+        }
     }
     steps.extend(steps::constants(
         &cargo,
@@ -333,6 +339,7 @@ pub fn fix(options: &Options) -> Result<Report> {
         portable,
         removed_macros,
         tests,
+        indexing,
     })
 }
 

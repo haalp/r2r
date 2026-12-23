@@ -95,10 +95,10 @@ fn drop_sized(cargo: &Cargo) -> Result<bool> {
 /// `impl Index<Span> for [u8] { .. &self[index.range()] .. }` is refused. The impl goes,
 /// and each `bytes[span]` becomes `bytes[(span).range()]`, which is what it did.
 /// rustc says where those are. Not for a crate whose users index with its types.
-pub(crate) fn write_out_indexing(cargo: &Cargo) -> Result<Option<String>> {
+pub(crate) fn write_out_indexing(cargo: &Cargo) -> Result<Option<(String, Indexing)>> {
     let mut undo = Undo::default();
     // By the type of the index: the text before and after it. `$name` in a macro stands for any.
-    let mut how: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut how = Indexing::new();
     for path in source_files(&cargo.dir) {
         let source = fs::read_to_string(&path)?;
         let Ok(tokens) = source.parse::<TokenStream>() else {
@@ -113,14 +113,33 @@ pub(crate) fn write_out_indexing(cargo: &Cargo) -> Result<Option<String>> {
     if how.is_empty() {
         return Ok(None);
     }
+    let count = follow_indexing(cargo, &how, false, &mut undo)?;
+    if cargo.check().is_ok() {
+        let types: Vec<&str> = how.keys().map(String::as_str).collect();
+        let said = format!(
+            "S038 REMOVED the impls that index a slice by `{}`, and wrote out {count} use(s)",
+            types.join("`, `")
+        );
+        return Ok(Some((said, how)));
+    }
+    undo.undo()?;
+    Ok(None)
+}
+
+/// What to write around an index of each type, to index a slice by it.
+pub type Indexing = BTreeMap<String, (String, String)>;
+
+/// Writes out each index that rustc no longer takes, in the crate or in its whole tree.
+pub(crate) fn follow_indexing(
+    cargo: &Cargo,
+    how: &Indexing,
+    whole_tree: bool,
+    undo: &mut Undo,
+) -> Result<usize> {
     let mut count = 0;
     for _ in 0..12 {
-        let wrong = cargo.bad_indexes()?;
-        if wrong.is_empty() {
-            break;
-        }
         let mut by_file: BTreeMap<PathBuf, Edits> = BTreeMap::new();
-        for (path, range, by) in wrong {
+        for (path, range, by) in cargo.bad_indexes(whole_tree)? {
             let any = how.iter().find(|(name, _)| name.starts_with('$'));
             let Some((before, after)) = how.get(&by).or(any.map(|(_, how)| how)) else {
                 continue;
@@ -138,23 +157,10 @@ pub(crate) fn write_out_indexing(cargo: &Cargo) -> Result<Option<String>> {
             undo.write(&path, replace(&source, edits))?;
         }
     }
-    if cargo.check().is_ok() {
-        let types: Vec<&str> = how.keys().map(String::as_str).collect();
-        return Ok(Some(format!(
-            "S038 REMOVED the impls that index a slice by `{}`, and wrote out {count} use(s)",
-            types.join("`, `")
-        )));
-    }
-    undo.undo()?;
-    Ok(None)
+    Ok(count)
 }
 
-fn index_impls(
-    tokens: TokenStream,
-    source: &str,
-    how: &mut BTreeMap<String, (String, String)>,
-    edits: &mut Edits,
-) {
+fn index_impls(tokens: TokenStream, source: &str, how: &mut Indexing, edits: &mut Edits) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let is_word =
         |i: usize, word: &str| matches!(trees.get(i), Some(TokenTree::Ident(w)) if w == word);

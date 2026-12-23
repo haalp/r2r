@@ -10,12 +10,13 @@ use serde_json::Value;
 
 use toml_edit::DocumentMut;
 
-use crate::cargo::Cargo;
+use crate::cargo::{Cargo, Undo};
 use crate::finding::{Finding, Severity};
 use crate::fix::{self, Tests};
 use crate::manifest::Manifest;
 use crate::port::{self, Root};
 use crate::scan::Scan;
+use crate::steps;
 
 pub struct Options {
     pub path: PathBuf,
@@ -221,6 +222,7 @@ pub fn tree(options: &Options) -> Result<Report> {
     let mut ports = Vec::new();
     let mut notes = Vec::new();
     let mut patches = Vec::new();
+    let mut indexing = steps::Indexing::new();
     let mut touched: BTreeMap<String, fix::Options> = BTreeMap::new();
     while let Some(id) = queue.pop_front() {
         let folder = folders[&id].clone();
@@ -259,6 +261,7 @@ pub fn tree(options: &Options) -> Result<Report> {
                 target: Some(target.clone()),
             };
             fix::fix(&how).map(|report| {
+                indexing.extend(report.indexing.clone());
                 if report.changes_api() {
                     touched.insert(folder.clone(), how);
                 }
@@ -394,6 +397,15 @@ pub fn tree(options: &Options) -> Result<Report> {
     }
     // Each copy was tried by itself. What one of them lost can be what another needs.
     for _ in 0..8 {
+        if !indexing.is_empty() {
+            let mut undo = Undo::default();
+            let count = steps::follow_indexing(&root, &indexing, true, &mut undo)?;
+            if count > 0 {
+                notes.push(format!(
+                    "wrote out {count} index(es) by a type of a crate below"
+                ));
+            }
+        }
         let Some(places) = root.errors()? else {
             break;
         };

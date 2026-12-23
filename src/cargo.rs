@@ -57,11 +57,33 @@ impl Cargo {
         }
     }
 
+    /// Paths are from the workspace's root, which can be the folder above.
+    fn source_file(&self, name: &str) -> PathBuf {
+        let file = self.dir.join(name);
+        match self.dir.parent().filter(|_| !file.is_file()) {
+            Some(above) => above.join(name),
+            None => file,
+        }
+    }
+
     /// Each `slice[index]` whose index is of a type that can't be one: the file,
     /// the place of `index`, and its type.
-    pub fn bad_indexes(&self) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
+    pub fn bad_indexes(
+        &self,
+        whole_tree: bool,
+    ) -> Result<Vec<(PathBuf, std::ops::Range<usize>, String)>> {
+        let messages = if whole_tree {
+            let output = self
+                .command("check")
+                .args(["--keep-going", "--message-format=json"])
+                .output()
+                .context("can't run cargo")?;
+            lines_of_json(&output)
+        } else {
+            self.messages()?
+        };
         let mut found = Vec::new();
-        for message in self.messages()? {
+        for message in messages {
             let message = &message["message"];
             let text = message["message"].as_str().unwrap_or_default();
             let Some((_, by)) = text.split_once("cannot be indexed by `") else {
@@ -80,7 +102,7 @@ impl Cargo {
                     continue;
                 };
                 let entry = (
-                    self.dir.join(file),
+                    self.source_file(file),
                     start as usize..end as usize,
                     by.clone(),
                 );
@@ -126,12 +148,7 @@ impl Cargo {
                     span = &span["expansion"]["span"];
                 }
                 let number = |key: &str| span[key].as_u64().unwrap_or(0) as usize;
-                // Paths are from the workspace's root, which can be the folder above.
-                let name = span["file_name"].as_str().unwrap_or_default();
-                let mut file = self.dir.join(name);
-                if let Some(above) = self.dir.parent().filter(|_| !file.is_file()) {
-                    file = above.join(name);
-                }
+                let file = self.source_file(span["file_name"].as_str().unwrap_or_default());
                 let place = (file, number("line_start"), number("column_start"));
                 if !found.contains(&place) {
                     found.push(place);
