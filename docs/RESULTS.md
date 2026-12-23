@@ -1,5 +1,74 @@
 # Results of building ported crates with Rattle
 
+## One tree of 153 crates, 23 December 2026
+
+A crate that depends on 100 popular ones was ported with `r2r tree --bold`, which brought in 153 crates in all, and built with the same Rattle compiler as below. Then `r2r cut` and the build ran in turns, four times. After each change Cargo built the whole tree on the ported copies.
+
+| | Before `cut` | After |
+|---|---|---|
+| Library compiled | 72 | **82** |
+| Library proved memory safe | 33 | **38** |
+| Proved with its tests | 20 | **24** |
+
+Two crates are in the first row and were counted apart. `byteorder` was built by itself, since its proof runs for minutes and then stays open. `serde_core` compiled in the fourth round, and its proof was still running after 12 minutes, with 27 GB of memory, when the disk was full. So nothing is known about its proof.
+
+Compiled is not proved. A crate that is only compiled has open proof goals, mostly at raw pointers.
+
+### Proved with their tests (24)
+
+`adler2`, `approx`\*, `cfg-if`, `cpufeatures`, `equivalent`, `fnv`, `heck`, `icu_locale_fallback_data`, `icu_normalizer_data`, `icu_properties_data`, `icu_segmenter_data`, `nohash-hasher`, `num-conv`, `num-integer`, `regex-syntax`, `rustc-hash`, `smawk`, `stable_deref_trait`\*, `static_assertions`, `strsim`, `thiserror`\*, `toml_datetime`, `unicode-xid`, `void`
+
+Only tests inside `src/` are built. The four `icu_*_data` crates are macros that hold data, so there is little in them to prove.
+
+### Library proved (14)
+
+`base64`, `crc32fast`, `fastdivide`, `hex`, `humantime`, `iana-time-zone`, `lexopt`, `matches`, `num-traits`, `oorandom`, `pathdiff`, `same-file`, `simd-adler32`, `unicode-width`
+
+Most of their tests need a dev-dependency, and the tree has none.
+
+### Compiled, with open proof goals (44)
+
+`aho-corasick`, `base16ct`, `bit-set`, `bit-vec`, `bytecount`, `byteorder`, `chrono`, `data-encoding`, `dtoa`, `fixedbitset`, `foldhash` (two versions), `form_urlencoded`, `itoa`, `lazy_static`, `linked-hash-map`, `litemap`, `log`, `memchr`, `minimal-lexical`, `nom`, `num-bigint`, `numtoa`, `once_cell`, `ordered-float`, `percent-encoding`, `pico-args`, `regex-automata`, `ryu`, `scopeguard`, `semver`, `serde_core` (proof not finished), `siphasher`, `slab`, `subtle`, `tap`, `tinyvec`\*, `unicode-ident`, `utf8_iter`, `utf8parse`, `utf_types`, `vec_map`, `walkdir`, `zmij`
+
+### What the ports lost
+
+These are not the published crates byte for byte. Counting the functions in `src/` by text, against crates.io:
+
+| Functions fewer than published | Crates |
+|---|---|
+| None | 61 of the 80 (without `byteorder` and `serde_core`) |
+| Up to 5% | 16 |
+| More | `approx` 9%, `tinyvec` 29%, `thiserror` 55% |
+
+The count misses an impl that has no function. So the ones marked \* deserve a word:
+
+- `thiserror`: a `Path` in a message, and a source that is a `dyn Error`, are gone. Its derive was written out by the real macro, and is not part of this count.
+- `tinyvec`: indexing by range, `splice` and `BorrowMut` are gone. Don't use this copy.
+- `approx`: comparing slices is gone.
+- `stable_deref_trait`: the impls for `Vec`, `String`, `Cow` and references are gone, which is most of what it is for.
+
+`regex-syntax` lost nothing: 947 functions before and after, and its proof covers all of them.
+
+### Not compiled (71)
+
+Among them are crates that many others need, and what stops each:
+
+| Crate | What Rattle refuses |
+|---|---|
+| `serde` | Calls where a type parameter is `str`, in the code for internally tagged enums |
+| `serde_json` | `Reference<'de, 's, str>`: the same |
+| `regex` | The same, where it passes a `&str` to `regex-automata` |
+| `libc`, `getrandom`, `rand` | Statics in an `extern` block, and what depends on them |
+| `smallvec`, `zerocopy` | Unions that reinterpret bytes |
+| `typenum`, `generic-array`, `sha2` | Constants computed from a generic parameter |
+| `time`, `deranged` | `u128` as a const parameter |
+| `hashbrown`, `indexmap` | `GlobalAlloc`, through `allocator-api2` |
+| `itertools`, `either`, `anyhow` | Several, such as `Pin::get_ref` and a `dyn` with no reference |
+
+`serde_core` compiled after it lost its impls for `Path`, `PathBuf`, `OsStr`, `OsString`, `CStr` and `Cow`, and for a `Box` of a `CStr` or an `OsStr`. A type with such a field needs a handwritten impl.
+
+## The first batch: 32 crates, source unchanged
+
 20 December 2026. Rattle was bootstrapped from `anthropics/rattle` at `3237c14` on a 32-vCPU x86-64 Linux machine with 64 GB of memory, which took two hours. The compiler's SHA-256 is `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`.
 
 Of the 30 crates in the main batch, Bazel reported 9 targets as built, which are the 9 proved in full below. `itoa` and `clap_lex` were built in an earlier batch.

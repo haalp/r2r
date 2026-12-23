@@ -66,6 +66,40 @@ A `cfg` is worked out where it can be: Rattle's target is x86-64 Linux, and the 
 
 `port` writes `const_eval = True` when a constant, a static or a `const` block calls a function, or a macro's body declares a constant. Rattle then refuses the crate without it (build).
 
-## Steps of `fix` with a number and no finding
+## Edits
 
-These are things that only a build showed, and that `fix` does to every crate where they apply: `S025` writes `dyn` in an old edition's bare trait objects, `S026` drops `#![crate_name]`, `S027` (with `--bold`) writes a fixed number for a function's address, and `S029` writes `crate::` in the 2015 edition's paths.
+Edits of `fix` that keep the meaning of ordinary Rust:
+
+| Number | The edit |
+|---|---|
+| `M001` | Writes a build script's `cfg`s, variables and generated code into the source |
+| `M010` | Moves a root such as `lib.rs` into `src/` |
+| `S001` | A `static mut` becomes a static `UnsafeCell` with an `unsafe impl Sync`, which promises what `static mut` did |
+| `S006` | Writes the bytes of an `include_bytes!` as an array, up to 64 KiB |
+| `S007` | Writes out a derive as the real macro does |
+| `S009` | `extern "system"` to `extern "C"`, the same ABI on x86-64 |
+| `S014` | Deletes a written `final` method such as `lt` or `clone_from`, so the trait's own is used |
+| `S015` | `&*(s as *const [A] as *const [B])` to `core::slice::from_raw_parts(..)` |
+| `S016` | An impl for `dyn A` becomes one for `&dyn A` |
+| `S017`, `S018` | Writes full paths in a `thread_local!`, and `String` for `Self::Owned` |
+| `S020`, `S022` | Writes out an `include!`, and a macro that declares modules |
+| `S021` | Writes a trait's computed constants out in each impl. Where that isn't enough, makes a function of a constant, **which changes the API**. |
+| `S023`, `S024` | `unsafe extern`, and `Once::new()` for `ONCE_INIT` |
+| `S025`, `S026`, `S029` | `dyn` and `crate::` where an old edition leaves them out, and no `#![crate_name]` |
+| `S036` | A function that only the crate calls takes `&[u8]`, and not any `B: AsRef<[u8]>` |
+| `S037` | Drops `Sized` bounds on associated types, which say nothing |
+
+Edits of `--bold`, which take something away:
+
+| Number | The edit |
+|---|---|
+| `S002` | A union becomes a struct with an option for each field, unless its fields reinterpret each other |
+| `S003` | Drops `repr(packed)`, where the layout is Rust's own |
+| `S010` | `read_volatile` to `black_box`, a weaker barrier |
+| `S016`, `S019` | Deletes an impl for `Path`, `OsStr`, `CStr`, `str` or a slice |
+| `S021` | Deletes an impl for a generic type that has only computed constants |
+| `S027` | A fixed number for a function's address |
+| `S038` | Deletes `impl Index<Span> for [u8]`, and writes out `[(span).range()]` at each use, in the crates above too |
+| `S039` | Drops `UnwindSafe` from a boxed closure |
+
+Repairs of `cut`, made only where Rattle's error asks for them: `const_eval = True`, the name of the trait that `Self::from` is of, and `char::from` for `char::try_from` of a byte.
