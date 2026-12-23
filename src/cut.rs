@@ -129,10 +129,7 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
     // By crate: where Rattle's errors are, and then what the scanner knows. Rattle
     // stops at a crate's first errors, so both go in the same round.
     let mut by_crate: BTreeMap<String, Vec<At>> = BTreeMap::new();
-    // From the end of each file, since a repair moves what is after it on its line.
-    let mut found = errors(&text);
-    found.sort_by(|a, b| (&a.1, b.2).cmp(&(&b.1, a.2)));
-    for (message, file, place) in found {
+    for (message, file, place) in errors(&text) {
         let path = tree.join(&file);
         let Some((folder, _)) = file.split_once('/').filter(|_| path.is_file()) else {
             continue;
@@ -147,10 +144,6 @@ pub fn cut(tree: &Path, log: &Path) -> Result<Report> {
             name_the_trait(&cargo, &path, place)?
         } else if message.contains("`char` doesn't implement `TryFrom<u8>`") {
             byte_to_char(&cargo, &path, place)?
-        } else if message.contains("a type parameter can't be `str`, a slice or a `dyn`") {
-            refer_once_more(&cargo, &path, place)?
-        } else if message.contains("found `&ArcStr`") || message.contains("found `&ArcSlice<") {
-            deref_first(&cargo, &path, place)?
         } else {
             None
         };
@@ -595,88 +588,6 @@ fn byte_to_char(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<Strin
         ));
     }
     undo.undo()?;
-    Ok(None)
-}
-
-/// `f(text)` to `f(&text)`, for an `f` that takes `&T`. Then `T` is `&str`, which has a
-/// size, and not `str`. A trait that has an impl for `&T` passes it on to `T`.
-fn refer_once_more(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<String>> {
-    struct Arguments(Place, Option<Range<usize>>);
-    impl Arguments {
-        fn look<'a>(&mut self, arguments: impl Iterator<Item = &'a syn::Expr>) {
-            for argument in arguments {
-                let start = argument.span().start();
-                if (start.line, start.column + 1) == self.0 {
-                    self.1 = Some(argument.span().byte_range());
-                }
-            }
-        }
-    }
-    impl<'ast> Visit<'ast> for Arguments {
-        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            self.look(call.args.iter());
-            visit::visit_expr_method_call(self, call);
-        }
-        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-            self.look(call.args.iter());
-            visit::visit_expr_call(self, call);
-        }
-        // Such as `tri!(map.serialize_entry(..))`.
-        fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
-            if let Ok(inner) = invocation.parse_body::<syn::Expr>() {
-                self.visit_expr(&inner);
-            }
-        }
-    }
-    let source = fs::read_to_string(path)?;
-    let Ok(file) = syn::parse_file(&source) else {
-        return Ok(None);
-    };
-    let mut arguments = Arguments(place, None);
-    arguments.visit_file(&file);
-    let Some(range) = arguments.1 else {
-        return Ok(None);
-    };
-    let old = &source[range.clone()];
-    let mut undo = Undo::default();
-    undo.write(path, replace(&source, vec![(range, format!("&{old}"))]))?;
-    if cargo.check().is_ok() {
-        return Ok(Some(format!("passed `&{old}`, so that no type is `str`")));
-    }
-    undo.undo()?;
-    Ok(None)
-}
-
-/// `&text` to `&*text`, where rustc goes from `&Arc<str>` to `&str` by itself.
-fn deref_first(cargo: &Cargo, path: &Path, place: Place) -> Result<Option<String>> {
-    struct References(Place, Option<Range<usize>>);
-    impl<'ast> Visit<'ast> for References {
-        fn visit_expr_reference(&mut self, reference: &'ast syn::ExprReference) {
-            let start = reference.span().start();
-            if (start.line, start.column + 1) == self.0 {
-                self.1 = Some(reference.expr.span().byte_range());
-            }
-            visit::visit_expr_reference(self, reference);
-        }
-    }
-    let source = fs::read_to_string(path)?;
-    let Ok(file) = syn::parse_file(&source) else {
-        return Ok(None);
-    };
-    let mut references = References(place, None);
-    references.visit_file(&file);
-    let Some(inner) = references.1 else {
-        return Ok(None);
-    };
-    for stars in ["*", "**"] {
-        let mut undo = Undo::default();
-        let edit = (inner.start..inner.start, stars.to_owned());
-        undo.write(path, replace(&source, vec![edit]))?;
-        if cargo.check().is_ok() {
-            return Ok(Some(format!("wrote the deref of an `Arc` as `&{stars}`")));
-        }
-        undo.undo()?;
-    }
     Ok(None)
 }
 
