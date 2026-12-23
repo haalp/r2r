@@ -320,6 +320,18 @@ fn give_back(done: &mut Vec<Undo>, removed: &mut Vec<(String, String)>) -> Resul
     Ok(())
 }
 
+/// The folders of the tree's members. The crates under them are not members.
+fn own_crates(tree: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(tree.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("workspace")?.get("members")?.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|member| Some(tree.join(member.as_str()?)))
+        .collect()
+}
+
 /// The features that the crate's `BUILD.bazel` turns on.
 fn features_in(folder: &Path) -> Vec<String> {
     let text = fs::read_to_string(folder.join("BUILD.bazel")).unwrap_or_default();
@@ -352,6 +364,7 @@ fn cascade(cargo: &Cargo, tree: &Path, places: Vec<At>) -> Result<Option<Cut>> {
     let package = folder
         .and_then(|folder| Manifest::load(&folder).ok())
         .map(|manifest| format!("{}@{}", manifest.name, manifest.version));
+    let own = own_crates(tree);
     let most = places.len() + MOST;
     let mut undo = Undo::default();
     let mut gone = Vec::new();
@@ -362,6 +375,11 @@ fn cascade(cargo: &Cargo, tree: &Path, places: Vec<At>) -> Result<Option<Cut>> {
             by_file.entry(path).or_default().insert((line, column));
         }
         let mut progress = false;
+        // The crate at the root is what all this is for, so nothing goes from it.
+        let is_own = |path: &PathBuf| own.iter().any(|folder| path.starts_with(folder));
+        if by_file.keys().any(is_own) {
+            break;
+        }
         for (path, places) in by_file {
             let inside = path
                 .strip_prefix(tree)

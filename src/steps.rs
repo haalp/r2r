@@ -462,7 +462,7 @@ fn is_punct(tree: Option<&TokenTree>, c: char) -> bool {
 /// A macro with no arguments whose body has a `mod name;` is written out where
 /// it is called. Rattle finds a module's file only from the crate's own text.
 fn inline_module_macros(cargo: &Cargo) -> Result<Vec<String>> {
-    let mut bodies: BTreeMap<String, String> = BTreeMap::new();
+    let mut bodies: BTreeMap<String, Vec<(PathBuf, String)>> = BTreeMap::new();
     let files = source_files(&cargo.dir);
     for path in &files {
         let source = fs::read_to_string(path)?;
@@ -488,38 +488,42 @@ fn inline_module_macros(cargo: &Cargo) -> Result<Vec<String>> {
             };
             if pattern.stream().is_empty() && rest.len() <= 1 && has_module(body.stream()) {
                 let range = body.span_open().byte_range().end..body.span_close().byte_range().start;
-                bodies.insert(name.to_string(), source[range].to_owned());
+                let body = (path.clone(), source[range].to_owned());
+                bodies.entry(name.to_string()).or_default().push(body);
             }
         }
     }
+    if bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let compiled = cargo.compiled_files()?;
     let mut done = Vec::new();
-    for (name, body) in bodies {
-        let mut undo = Undo::default();
-        let mut calls = 0;
-        for path in &files {
+    for (name, mut bodies) in bodies {
+        for path in files.iter().filter(|path| compiled.contains(path)) {
             let source = fs::read_to_string(path)?;
             let Ok(file) = syn::parse_file(&source) else {
                 continue;
             };
-            let edits: Edits = file
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    syn::Item::Macro(call) if call.mac.path.is_ident(name.as_str()) => {
-                        Some((item.span().byte_range(), body.clone()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            calls += edits.len();
-            if !edits.is_empty() {
-                undo.write(path, replace(&source, edits))?;
+            let mut calls = file.items.iter().filter_map(|item| match item {
+                syn::Item::Macro(call) if call.mac.path.is_ident(name.as_str()) => {
+                    Some(item.span().byte_range())
+                }
+                _ => None,
+            });
+            let (Some(call), None) = (calls.next(), calls.next()) else {
+                continue;
+            };
+            // Two files can each have a macro of that name. The file's own comes first.
+            bodies.sort_by_key(|(of, _)| of != path);
+            for (_, body) in &bodies {
+                let mut undo = Undo::default();
+                undo.write(path, replace(&source, vec![(call.clone(), body.clone())]))?;
+                if cargo.check().is_ok() {
+                    done.push(format!("S022 wrote out `{name}!`, which declares modules"));
+                    break;
+                }
+                undo.undo()?;
             }
-        }
-        if calls == 1 && cargo.check().is_ok() {
-            done.push(format!("S022 wrote out `{name}!`, which declares modules"));
-        } else {
-            undo.undo()?;
         }
     }
     Ok(done)

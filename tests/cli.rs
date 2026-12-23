@@ -740,6 +740,15 @@ fn a_cut_takes_what_needed_it_along_and_stops_at_what_the_tree_needs() {
 
     let more: String = (0..80).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
     std::fs::write(dir.join("low/src/lib.rs"), low + &more).unwrap();
+    // `needed` is what the root crate calls. Without it going too, the rest gains nothing.
+    let report = r2r::cut::cut(&dir, &dir.join("log")).unwrap();
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    assert_eq!(
+        report.kept,
+        [("low/src/lib.rs:5".to_owned(), "fn needed".to_owned())]
+    );
+
+    write("log", "error: refused\n --> low/src/inner.rs:2:5\n");
     let report = r2r::cut::cut(&dir, &dir.join("log")).unwrap();
     let removed: Vec<&str> = report
         .removed
@@ -751,7 +760,6 @@ fn a_cut_takes_what_needed_it_along_and_stops_at_what_the_tree_needs() {
         removed.contains(&"use one") && removed.contains(&"fn uses_one"),
         "{removed:?}"
     );
-    // `needed` could only go together with `top`'s only function, which is allowed too.
     let low = std::fs::read_to_string(dir.join("low/src/lib.rs")).unwrap();
     assert!(low.contains("two") && !low.contains("one"), "{low}");
     let _ = std::fs::remove_dir_all(&dir);
