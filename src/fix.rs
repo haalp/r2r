@@ -594,6 +594,17 @@ fn remove_dependency(document: &mut DocumentMut, name: &str) {
                     .is_some_and(|(of, _)| of.trim_end_matches('?') == key)
         })
     });
+    // An optional dependency is a feature by the same name, and someone may ask for it.
+    let features = document
+        .entry("features")
+        .or_insert(toml_edit::Item::Table(Default::default()));
+    if let Some(features) = features.as_table_like_mut() {
+        for key in keys {
+            if !features.contains_key(&key) {
+                features.insert(&key, toml_edit::value(toml_edit::Array::new()));
+            }
+        }
+    }
 }
 
 fn remove_derive_features(document: &mut DocumentMut) {
